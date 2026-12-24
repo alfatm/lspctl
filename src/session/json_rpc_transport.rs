@@ -14,6 +14,8 @@ const DEFAULT_JSON_RPC_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) struct JsonRpcFrameReader<R> {
     input: BufReader<R>,
     max_body_bytes: NonZeroUsize,
+    /// What is left of a body that was refused for its size.
+    refused_bytes: usize,
 }
 
 /// One decoded JSON-RPC message with its exact wire bytes.
@@ -38,6 +40,7 @@ impl<R: AsyncRead + Unpin> JsonRpcFrameReader<R> {
         Self {
             input: BufReader::new(input),
             max_body_bytes,
+            refused_bytes: 0,
         }
     }
 
@@ -52,15 +55,18 @@ impl<R: AsyncRead + Unpin> JsonRpcFrameReader<R> {
             .map(|frame| frame.message))
     }
 
-    /// Reads one message while retaining the exact header and body for explicit tracing.
+    /// Reads one message while retaining the exact header and body for explicit tracing. After
+    /// `InboundBodyTooLarge`, and no other error, the reader goes on with the next message.
     pub(crate) async fn read_json_rpc_frame_with_bytes(
         &mut self,
     ) -> Result<Option<JsonRpcFrame>, JsonRpcTransportError> {
+        self.skip_refused_body().await?;
         let Some(header) = self.read_bounded_header().await? else {
             return Ok(None);
         };
         let content_length = parse_content_length(&header)?;
         if content_length > self.max_body_bytes.get() {
+            self.refused_bytes = content_length;
             return Err(JsonRpcTransportError::InboundBodyTooLarge {
                 declared_size: content_length,
                 limit: self.max_body_bytes.get(),
@@ -85,6 +91,26 @@ impl<R: AsyncRead + Unpin> JsonRpcFrameReader<R> {
             Value::Array(_) => Err(JsonRpcTransportError::BatchUnsupported),
             _ => Err(JsonRpcTransportError::MessageNotObject),
         }
+    }
+
+    async fn skip_refused_body(&mut self) -> Result<(), JsonRpcTransportError> {
+        while self.refused_bytes > 0 {
+            let available = self
+                .input
+                .fill_buf()
+                .await
+                .map_err(JsonRpcTransportError::ReadBody)?
+                .len();
+            if available == 0 {
+                return Err(JsonRpcTransportError::ReadBody(
+                    io::ErrorKind::UnexpectedEof.into(),
+                ));
+            }
+            let skipped = available.min(self.refused_bytes);
+            self.input.consume(skipped);
+            self.refused_bytes -= skipped;
+        }
+        Ok(())
     }
 
     async fn read_bounded_header(&mut self) -> Result<Option<Vec<u8>>, JsonRpcTransportError> {
@@ -396,10 +422,9 @@ mod tests {
             Err(JsonRpcTransportError::HeaderTooLarge { .. })
         ));
 
-        let mut reader = JsonRpcFrameReader::with_body_limit(
-            b"Content-Length: 65\r\n\r\n".as_slice(),
-            NonZeroUsize::new(64).unwrap(),
-        );
+        let refused = [b"Content-Length: 65\r\n\r\n".as_slice(), &[b'x'; 65]].concat();
+        let mut reader =
+            JsonRpcFrameReader::with_body_limit(refused.as_slice(), NonZeroUsize::new(64).unwrap());
         assert!(matches!(
             reader.read_json_rpc_frame().await,
             Err(JsonRpcTransportError::InboundBodyTooLarge {
@@ -407,6 +432,7 @@ mod tests {
                 limit: 64
             })
         ));
+        assert_eq!(reader.read_json_rpc_frame().await.unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]

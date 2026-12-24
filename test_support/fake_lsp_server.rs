@@ -759,6 +759,23 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
             Some("test/notification-flood") if scenario == Scenario::NotificationFlood => {
                 return notification_flood(input, &mut output, event_log, &message);
             }
+            Some("test/large-message") => {
+                let filler = "x".repeat(message["params"]["bytes"].as_u64().unwrap() as usize);
+                let sent = if message["params"]["notification"] == true {
+                    let notification = json!({
+                        "jsonrpc": "2.0",
+                        "method": "window/logMessage",
+                        "params": {"type": 3, "message": filler}
+                    });
+                    write_frame(&mut output, &notification, scenario)
+                        .and_then(|()| result(&mut output, &message, Value::Null, scenario))
+                } else {
+                    result(&mut output, &message, json!(filler), scenario)
+                };
+                if sent.is_err() {
+                    return ExitCode::from(1);
+                }
+            }
             Some("test/crash") => {
                 eprintln!("fixture server crashed while handling test/crash");
                 return ExitCode::from(42);

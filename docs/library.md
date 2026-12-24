@@ -36,6 +36,7 @@ Owner that is already running.
 | Owner of another build | refused with `owner_build_incompatible` and left running, because another client may be using it; after `lspctl session stop` the next query starts one of its own build. Two frontends share an Owner only when both are built from one lspctl commit |
 | Agent sessions | share one Owner: variables that name the calling agent are not passed to the server. One that the server needs is declared in its `environment` table |
 | Many clients at once | wait their turn; a caller needs no reconnect loop. Each Workspace has one Owner for a server, also when many clients start it together |
+| Server message over `protocol.max_message_bytes` | fails the running query with `inbound_message_too_large` and leaves the Owner alive. The message is skipped unread, so one that was no answer fails the query too |
 
 ## Time limits and delivery
 

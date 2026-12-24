@@ -426,3 +426,43 @@ fn apply_against_a_stopped_owner_is_refused_and_writes_once_afterwards() {
     assert_eq!(fixture.embedded(apply)["ok"], true);
     assert_eq!(fs::read(&source).unwrap(), b"fn newkspace() {}\n");
 }
+
+#[test]
+fn oversized_server_messages_fail_one_query_and_keep_the_owner() {
+    const MIB: usize = 1024 * 1024;
+    let cases = [
+        (MIB, json!({"bytes": 2 * MIB})),
+        // The server answers the failed query after all, and nobody waits for that answer.
+        (MIB, json!({"bytes": 2 * MIB, "notification": true})),
+        // The server may send it, but it does not fit the Owner's own answer to the client.
+        (128 * MIB, json!({"bytes": 64 * MIB})),
+    ];
+    thread::scope(|scope| {
+        for (limit, params) in cases {
+            scope.spawn(move || {
+                let fixture = Fixture::with_configuration(&format!(
+                    "[protocol]\nmax_message_bytes = {limit}\n"
+                ));
+                let workspace = fixture.workspace();
+                let before = success(fixture.spawn_text_query(&workspace));
+
+                let client = fixture
+                    .raw(&workspace, "test/large-message", &params)
+                    .spawn()
+                    .unwrap();
+                assert_eq!(
+                    failure(client, SILENCE),
+                    json!(["inbound_message_too_large", "uncertain", "unsafe"]),
+                    "{params}"
+                );
+
+                let after = success(fixture.spawn_text_query(&workspace));
+                assert_eq!(after["result"], json!(text_of("workspace")));
+                assert_eq!(
+                    after["context"]["ownerGeneration"],
+                    before["context"]["ownerGeneration"]
+                );
+            });
+        }
+    });
+}

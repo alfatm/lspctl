@@ -36,7 +36,8 @@ use super::{
     owner_protocol::{
         AuthenticatedOwnerRequest, OWNER_PROTOCOL_VERSION, OWNER_QUEUE_LIMIT, OwnerDocumentInput,
         OwnerEndpoint, OwnerLaunchSettings, OwnerRequest, OwnerResponse,
-        constant_time_token_matches, read_owner_message, write_owner_message,
+        constant_time_token_matches, inbound_message_too_large, read_owner_message,
+        write_owner_response,
     },
     process_supervision::SupervisedServerProcess,
     session_log::SessionLog,
@@ -222,10 +223,19 @@ struct ReaderQuiescenceRequest {
     resume: oneshot::Receiver<()>,
 }
 
+enum ServerFrame {
+    Message(JsonRpcFrame),
+    /// Its body was skipped, so nobody knows what it was.
+    TooLarge {
+        declared_size: usize,
+        limit: usize,
+    },
+}
+
 struct LspRuntime {
     process: SupervisedServerProcess,
     reader: Option<JsonRpcFrameReader<tokio::process::ChildStdout>>,
-    frames: Option<mpsc::Receiver<Result<Option<JsonRpcFrame>, String>>>,
+    frames: Option<mpsc::Receiver<Result<Option<ServerFrame>, String>>>,
     reader_quiescence: Option<mpsc::Sender<ReaderQuiescenceRequest>>,
     reader_task: Option<JoinHandle<()>>,
     writer: JsonRpcFrameWriter<tokio::process::ChildStdin>,
@@ -235,6 +245,8 @@ struct LspRuntime {
     stderr_closed: bool,
     stderr_tail: Arc<Mutex<String>>,
     next_request_id: i64,
+    /// Requests that have failed for their caller and may still be answered.
+    given_up: BTreeSet<i64>,
     negotiated: NegotiatedCapabilities,
     diagnostics: DiagnosticCache,
     documents: DocumentStore,
@@ -775,6 +787,7 @@ impl LspRuntime {
             stderr_closed: false,
             stderr_tail,
             next_request_id: 1,
+            given_up: BTreeSet::new(),
             negotiated: placeholder,
             diagnostics: DiagnosticCache::new(
                 settings.max_diagnostic_snapshots,
@@ -845,7 +858,15 @@ impl LspRuntime {
                     tokio::select! {
                         biased;
                         frame = &mut read => {
-                            let frame = frame.map_err(|error| error.to_string());
+                            let frame = match frame {
+                                Err(JsonRpcTransportError::InboundBodyTooLarge {
+                                    declared_size,
+                                    limit,
+                                }) => Ok(Some(ServerFrame::TooLarge { declared_size, limit })),
+                                frame => frame
+                                    .map(|frame| frame.map(ServerFrame::Message))
+                                    .map_err(|error| error.to_string()),
+                            };
                             let terminal = !matches!(frame, Ok(Some(_)));
                             if sender.send(frame).await.is_err() || terminal {
                                 return;
@@ -927,6 +948,15 @@ impl LspRuntime {
                         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "LSP reader stopped during initialization"))?
                         .map_err(io::Error::other)?
                         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Server exited during initialization"))?;
+                    let frame = match frame {
+                        ServerFrame::Message(frame) => frame,
+                        ServerFrame::TooLarge { declared_size, limit } => {
+                            return Err(io::Error::other(JsonRpcTransportError::InboundBodyTooLarge {
+                                declared_size,
+                                limit,
+                            }));
+                        }
+                    };
                     if let Some(trace) = &mut self.startup_trace {
                         trace.push("server_to_client", &frame.header, &frame.body, &frame.message);
                     }
@@ -1091,10 +1121,28 @@ impl LspRuntime {
     async fn handle_concurrent_frame(
         &mut self,
         owner_generation: &str,
-        frame: JsonRpcFrame,
+        frame: ServerFrame,
         active: &mut BTreeMap<i64, ActiveQuery>,
         deadline: TokioInstant,
     ) -> Result<(), String> {
+        let frame = match frame {
+            ServerFrame::Message(frame) => frame,
+            ServerFrame::TooLarge {
+                declared_size,
+                limit,
+            } => {
+                self.log.push(
+                    "protocol_violation",
+                    "error",
+                    format!("Skipped a server message of {declared_size} bytes"),
+                );
+                // The message may have been the answer, and then no other one comes.
+                self.given_up.extend(active.keys());
+                let failure = inbound_message_too_large(declared_size, limit);
+                fail_active_queries(owner_generation, active, failure).await;
+                return Ok(());
+            }
+        };
         for query in active.values_mut() {
             if let Some(trace) = &mut query.trace {
                 trace.push(
@@ -1110,6 +1158,10 @@ impl LspRuntime {
             let id = message.get("id").and_then(Value::as_i64).ok_or_else(|| {
                 "The server returned a response with a non-integer identifier".to_owned()
             })?;
+            let given_up = self.given_up.remove(&id);
+            if given_up {
+                return Ok(());
+            }
             let Some(mut query) = active.remove(&id) else {
                 return Err(
                     "The server returned an unknown or duplicate response identifier".to_owned(),
@@ -1367,7 +1419,7 @@ impl LspRuntime {
 
     async fn handle_drained_reader_frame(
         &mut self,
-        frame: Result<Option<JsonRpcFrame>, String>,
+        frame: Result<Option<ServerFrame>, String>,
         active: &mut BTreeMap<i64, ActiveQuery>,
         deadline: TokioInstant,
     ) -> Result<(), String> {
@@ -2257,13 +2309,13 @@ impl LspRuntime {
                     _ = tokio_time::sleep_until(deadline) => break,
                     frame = self.frames.as_mut().expect("ready Owners have an LSP reader pump").recv() => {
                         match frame {
-                            Some(Ok(Some(frame))) if is_response_for(&frame.message, &json!(id)) => {
+                            Some(Ok(Some(ServerFrame::Message(frame)))) if is_response_for(&frame.message, &json!(id)) => {
                                 if frame.message.get("result") != Some(&Value::Null) {
                                     self.log.push("protocol_violation", "warning", "Shutdown returned a non-null result");
                                 }
                                 break;
                             }
-                            Some(Ok(Some(frame))) => {
+                            Some(Ok(Some(ServerFrame::Message(frame)))) => {
                                 let message = frame.message;
                                 if message.get("id").is_some() && message.get("method").is_some() {
                                     if self.queue_server_request(message, &mut no_active_queries, deadline).await.is_err() {
@@ -2645,7 +2697,7 @@ where
                     "data": {"sessionIdentity": endpoint.session_identity, "reason": "authentication_failed"}
                 }),
             );
-            write_owner_message(stream, &failure).await?;
+            write_owner_response(stream, &failure).await?;
             return Ok(None);
         }
         Ok(Some(request))
@@ -2665,7 +2717,7 @@ async fn handle_owner_connection(
 ) -> io::Result<()> {
     if matches!(&request.request, OwnerRequest::Status) {
         let response = OwnerResponse::success(&endpoint.owner_generation, status.borrow().clone());
-        write_owner_message(&mut stream, &response).await?;
+        write_owner_response(&mut stream, &response).await?;
         return Ok(());
     }
     let (response_tx, response_rx) = oneshot::channel();
@@ -2679,7 +2731,7 @@ async fn handle_owner_connection(
             &endpoint.owner_generation,
             owner_draining_failure(&endpoint.session_identity),
         );
-        write_owner_message(&mut stream, &failure).await?;
+        write_owner_response(&mut stream, &failure).await?;
         return Ok(());
     }
     let pending = PendingOwnerRequest {
@@ -2707,7 +2759,7 @@ async fn handle_owner_connection(
                 "data": {"limit": OWNER_QUEUE_LIMIT, "depth": OWNER_QUEUE_LIMIT}
             }),
         );
-        write_owner_message(&mut stream, &failure).await?;
+        write_owner_response(&mut stream, &failure).await?;
         return Ok(());
     }
     if let Some(queue_deadline) = queue_deadline {
@@ -2716,7 +2768,7 @@ async fn handle_owner_connection(
         tokio::select! {
             response = &mut response_rx => {
                 if let Ok(response) = response {
-                    write_owner_message(&mut stream, &response).await?;
+                    write_owner_response(&mut stream, &response).await?;
                     let _ = delivered_tx.send(());
                 }
             }
@@ -2734,7 +2786,7 @@ async fn handle_owner_connection(
                     &endpoint.owner_generation,
                     queue_deadline_failure(queue_deadline),
                 );
-                write_owner_message(&mut stream, &failure).await?;
+                write_owner_response(&mut stream, &failure).await?;
             }
             disconnected = stream.read_u8() => {
                 let _ = disconnected;
@@ -2756,7 +2808,7 @@ async fn await_owner_response(
     tokio::select! {
         response = response_rx => {
             if let Ok(response) = response {
-                write_owner_message(stream, &response).await?;
+                write_owner_response(stream, &response).await?;
                 let _ = delivered_tx.send(());
             }
         }
@@ -3204,7 +3256,7 @@ fn rfc3339_after(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::owner_protocol::write_owner_message, *};
     use tokio::io::AsyncWriteExt;
 
     struct HandshakeFixture {
