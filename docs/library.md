@@ -74,6 +74,7 @@ connections at once, or eight that send slowly, can make a live Owner look hung.
 | The Owner hangs while it holds the request | `transport_failed` | `uncertain` | 11 seconds, whatever the deadline |
 | The Owner dies while it holds the request, or its answer is not valid | `transport_failed` | `uncertain` | at once |
 | The Owner lives but never answers a dispatched request | `transport_failed` | `uncertain` | the deadline, `request_timeout`, `session.cancellation_grace` and 10 seconds; without a deadline there is no limit |
+| The Owner stops, for idleness or on request, before it dispatched the request | `owner_unavailable`; after an idle one the next call starts a new Owner | `not_sent` | the end of the shutdown |
 | `preview_edit` or `apply` of a guarded Preview while the Owner hangs | `owner_unavailable`, nothing written; the Preview stays good | `not_sent` | 10 seconds for each check of the Owner |
 
 lspctl sends no request a second time. `retry` is `safe` exactly where `delivery` is `not_sent` above.

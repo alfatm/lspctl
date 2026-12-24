@@ -389,6 +389,54 @@ fn client_that_is_not_admitted_waits_until_its_deadline() {
 }
 
 #[test]
+fn idle_owner_that_shuts_down_takes_no_request_and_the_next_one_replaces_it() {
+    let fixture = Fixture::with_configuration("[session]\nidle_timeout = \"1s\"\n");
+    let workspace = fixture.workspace();
+    let release = fixture.root.path().join("release");
+    let hold = json!({"releaseMarker": release});
+    let mut client = fixture.raw(&workspace, "test/hold-shutdown", &hold);
+    success(client.spawn().unwrap());
+    let (_, endpoint) = fixture.endpoint();
+    wait_until("the idle Owner shuts down", || {
+        fixture.dispatched("shutdown") == 1
+    });
+
+    // A client that had found the Owner before it began to shut down.
+    let mut early = TcpStream::connect(endpoint["address"].as_str().unwrap()).unwrap();
+    let request = json!({
+        "ownerProtocolVersion": endpoint["ownerProtocolVersion"],
+        "sessionIdentity": endpoint["sessionIdentity"],
+        "ownerGeneration": endpoint["ownerGeneration"],
+        "token": endpoint["token"],
+        "request": {
+            "kind": "dispatch", "method": "test/early", "refresh_open_documents": false,
+            "raw_request": true, "request_timeout_ms": 1000, "trace_protocol": false,
+            "apply_edits": false
+        }
+    });
+    early
+        .write_all(&frame(request.to_string().as_bytes()))
+        .unwrap();
+    let next = fixture.spawn_text_query(&workspace);
+    // Long enough for the next client to meet the lock of the old Owner.
+    thread::sleep(Duration::from_millis(500));
+    fs::write(&release, "").unwrap();
+
+    let refused: Value = serde_json::from_slice(&read_frame(&mut early)).unwrap();
+    let error = &refused["error"];
+    assert_eq!(
+        json!([error["code"], error["delivery"], error["retry"]]),
+        json!(["owner_unavailable", "not_sent", "safe"])
+    );
+    let answer = success(next);
+    assert_eq!(answer["result"], json!(text_of("workspace")));
+    assert_ne!(
+        answer["context"]["ownerGeneration"],
+        endpoint["ownerGeneration"]
+    );
+}
+
+#[test]
 fn stopped_owner_ends_the_request_it_holds_with_uncertain_delivery() {
     let fixture = Fixture::new();
     let held = fixture.spawn_held_request();

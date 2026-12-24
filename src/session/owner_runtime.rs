@@ -676,8 +676,15 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
             }
             _ = &mut idle_sleep, if active_queries.is_empty() => {
                 lsp.log.push("lifecycle", "info", "Owner idle timeout reached");
+                draining.store(true, Ordering::Release);
+                status_tx.send_modify(|status| status["state"] = json!("draining"));
+                // While the lock is still held: a client that finds no endpoint waits for the lock
+                // and starts the next Owner, where one that reached this Owner would be refused.
+                let _ = fs::remove_file(&bootstrap.endpoint_path);
                 lsp.graceful_shutdown().await;
-                should_stop = true;
+                // Not through the check for a broken transport below: the server is gone by now, and
+                // what still waits was never dispatched.
+                break;
             }
             changed = connection_closed_rx.changed() => {
                 if changed.is_ok() {
@@ -725,19 +732,25 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
         }
     }
 
-    listener_task.abort();
+    draining.store(true, Ordering::Release);
     fail_active_queries(
         &bootstrap.owner_generation,
         &mut active_queries,
         request_cancelled("owner_stopped"),
     )
     .await;
-    fail_queued_requests(
-        &bootstrap.owner_generation,
-        &mut requests_rx,
-        owner_draining_failure(&bootstrap.session_identity),
-    )
-    .await;
+    // Closed first: a request that entered after the last look would get no answer, and its client
+    // could not tell that it was never dispatched.
+    for queue in [&mut requests_rx, &mut controls_rx] {
+        queue.close();
+        fail_queued_requests(
+            &bootstrap.owner_generation,
+            queue,
+            owner_draining_failure(&bootstrap.session_identity),
+        )
+        .await;
+    }
+    listener_task.abort();
     retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
     Ok(())
 }
@@ -2851,10 +2864,12 @@ async fn handle_owner_connection(
     } else {
         requests.try_send(pending)
     };
-    if queued.is_err() {
-        let failure = OwnerResponse::failure(
-            &endpoint.owner_generation,
-            json!({
+    if let Err(refused) = queued {
+        let failure = match refused {
+            mpsc::error::TrySendError::Closed(_) => {
+                owner_draining_failure(&endpoint.session_identity)
+            }
+            mpsc::error::TrySendError::Full(_) => json!({
                 "category": "unavailable",
                 "code": "owner_queue_full",
                 "message": "The Owner operation queue is full.",
@@ -2863,7 +2878,8 @@ async fn handle_owner_connection(
                 "retry": "safe",
                 "data": {"limit": OWNER_QUEUE_LIMIT, "depth": OWNER_QUEUE_LIMIT}
             }),
-        );
+        };
+        let failure = OwnerResponse::failure(&endpoint.owner_generation, failure);
         write_owner_response(&mut stream, &failure).await?;
         return Ok(());
     }

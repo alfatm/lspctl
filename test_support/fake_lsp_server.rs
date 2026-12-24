@@ -99,6 +99,7 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
         Err(_) => return ExitCode::from(1),
     };
     let mut delayed = None;
+    let mut shutdown_release = None;
     let mut workspace_uri = None;
     let mut partial_limit_request = None;
     let mut open_documents = BTreeMap::new();
@@ -838,7 +839,16 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
+            Some("test/hold-shutdown") => {
+                shutdown_release = message["params"]["releaseMarker"].as_str().map(str::to_owned);
+                if result(&mut output, &message, Value::Null, scenario).is_err() {
+                    return ExitCode::from(1);
+                }
+            }
             Some("shutdown") => {
+                if let Some(release) = &shutdown_release {
+                    wait_for_release(release);
+                }
                 return if result(&mut output, &message, Value::Null, scenario).is_ok() {
                     ExitCode::SUCCESS
                 } else {
