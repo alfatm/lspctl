@@ -48,9 +48,9 @@ that stays unanswered for 10 seconds. The cost is that a stopped Owner is notice
 |---|---|---|---|
 | The deadline passes before the request is dispatched, whether the Owner is busy, still starting or hung | `queue_deadline_exceeded` | `not_sent` | the deadline and 1 second |
 | No deadline, and the Owner does not answer from the start | `owner_unavailable` | `not_sent` | `session.owner_startup_timeout` |
-| The Owner hangs while it holds the request | `owner_unavailable` | `uncertain` | 11 seconds, whatever the deadline |
-| The Owner dies while it holds the request, or its answer is not valid | `owner_unavailable` | `uncertain` | at once |
-| The Owner lives but never answers a dispatched request | `owner_unavailable` | `uncertain` | the deadline, `request_timeout`, `session.cancellation_grace` and 10 seconds; without a deadline there is no limit |
+| The Owner hangs while it holds the request | `transport_failed` | `uncertain` | 11 seconds, whatever the deadline |
+| The Owner dies while it holds the request, or its answer is not valid | `transport_failed` | `uncertain` | at once |
+| The Owner lives but never answers a dispatched request | `transport_failed` | `uncertain` | the deadline, `request_timeout`, `session.cancellation_grace` and 10 seconds; without a deadline there is no limit |
 | `preview_edit` or `apply` of a guarded Preview while the Owner hangs | `owner_unavailable`, nothing written; the Preview stays good | `not_sent` | 10 seconds for each check of the Owner |
 
 lspctl sends no request a second time. `retry` is `safe` exactly where `delivery` is `not_sent` above.

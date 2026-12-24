@@ -1603,16 +1603,21 @@ fn owner_exchange_failure(
         .and_then(|current| current.failure)
         .map(contract_failure_from_owner)
         .unwrap_or_else(|| {
-            let mut failure = owner_unavailable(&endpoint.session_identity, reason);
-            if uncertain {
-                failure.message =
-                    "The background Owner gave no valid answer to a request it may have received."
-                        .to_owned();
-                failure.stage = "await_response";
-                failure.delivery = "uncertain";
-                failure.retry = "unsafe";
+            if !uncertain {
+                return owner_unavailable(&endpoint.session_identity, reason);
             }
-            failure
+            ContractFailure {
+                exit_code: 5,
+                category: "query",
+                code: "transport_failed",
+                message:
+                    "The background Owner gave no valid answer to a request it may have received."
+                        .to_owned(),
+                stage: "await_response",
+                delivery: "uncertain",
+                retry: "unsafe",
+                data: json!({"reason": reason}),
+            }
         })
 }
 

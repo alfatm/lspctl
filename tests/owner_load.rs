@@ -352,7 +352,7 @@ fn stopped_owner_ends_the_request_it_holds_with_uncertain_delivery() {
 
     assert_eq!(
         failure(held, SILENCE + SLACK),
-        json!(["owner_unavailable", "uncertain", "unsafe"])
+        json!(["transport_failed", "uncertain", "unsafe"])
     );
     assert_eq!(fixture.dispatched("test/await-file-change"), 1);
 }
@@ -365,7 +365,7 @@ fn killed_owner_ends_the_request_it_holds_with_uncertain_delivery() {
 
     assert_eq!(
         failure(held, SLACK),
-        json!(["owner_unavailable", "uncertain", "unsafe"])
+        json!(["transport_failed", "uncertain", "unsafe"])
     );
     fs::write(fixture.root.path().join("never"), "").unwrap();
     success(fixture.spawn_text_query(&fixture.workspace()));
@@ -394,7 +394,7 @@ fn invalid_answers_end_a_dispatched_request_with_uncertain_delivery() {
                     .unwrap();
                 assert_eq!(
                     failure(client, limit),
-                    json!(["owner_unavailable", "uncertain", "unsafe"])
+                    json!(["transport_failed", "uncertain", "unsafe"])
                 );
             });
         }
