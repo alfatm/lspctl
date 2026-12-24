@@ -676,10 +676,8 @@ pub(crate) async fn connect_or_start_owner(
             }
         } else {
             // An Owner that holds the lock is alive, however slow: a second one could only exit.
-            let gone = owner_lock_is_free(&owner_lock_path);
+            let gone = remove_dead_endpoint(&endpoint_path, &owner_lock_path);
             if gone {
-                // Left behind by an earlier Owner, it would be read as the answer of the new one.
-                let _ = fs::remove_file(&endpoint_path);
                 launch_owner(configuration, authorized, trace_initialization, &paths)?;
                 launched = true;
             }
@@ -1454,11 +1452,14 @@ fn take_free_owner_lock(path: &Path) -> Option<std::fs::File> {
 
 /// Holds the lock while it deletes: an Owner that started in between would lose its endpoint, and
 /// nobody could reach it or start another.
-fn remove_dead_endpoint(endpoint_path: &Path, owner_lock_path: &Path) {
+///
+/// Returns whether no Owner lives.
+fn remove_dead_endpoint(endpoint_path: &Path, owner_lock_path: &Path) -> bool {
     let owner_lock = take_free_owner_lock(owner_lock_path);
     if owner_lock.is_some() {
         let _ = fs::remove_file(endpoint_path);
     }
+    owner_lock.is_some()
 }
 
 fn write_private_json(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
@@ -1640,4 +1641,35 @@ fn run_async<F: std::future::Future>(future: F) -> F::Output {
         .build()
         .expect("Tokio runtime construction is infallible on supported platforms")
         .block_on(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_that_starts_beside_a_client_keeps_its_endpoint() {
+        let root = tempfile::TempDir::new().unwrap();
+        let [endpoint, lock] = ["endpoint", "lock"].map(|name| root.path().join(name));
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    remove_dead_endpoint(&endpoint, &lock);
+                }
+            });
+            let mut lost = 0;
+            for _ in 0..500 {
+                let mut owner_lock = None;
+                while owner_lock.is_none() {
+                    owner_lock = take_free_owner_lock(&lock);
+                }
+                fs::write(&endpoint, "").unwrap();
+                thread::sleep(Duration::from_micros(100));
+                lost += usize::from(!endpoint.exists());
+            }
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(lost, 0);
+        });
+    }
 }
