@@ -30,6 +30,7 @@ Owner that is already running.
 | Relative file | resolved against the Workspace, not the current directory |
 | Threads | calls block; do not make them inside an async runtime |
 | Edits | an existing Preview can be shown, applied or discarded; the library does not create one |
+| Open files changed on disk | refreshed before every query that depends on other files; one that cannot be read is listed in `Evidence.refresh_failures` and does not fail the query |
 
 ## No stability promise
 

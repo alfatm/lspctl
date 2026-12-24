@@ -93,6 +93,8 @@ struct ActiveQuery {
     partial_chunks: Vec<Value>,
     partial_bytes: usize,
     trace: Option<ProtocolTrace>,
+    /// The Documents the request itself names; the others were only refreshed for it.
+    requested_documents: Vec<OwnerDocumentInput>,
     validated_documents: Vec<OwnerDocumentInput>,
     raw_request: bool,
     apply_edits: bool,
@@ -1073,6 +1075,7 @@ impl LspRuntime {
                 partial_chunks: Vec::new(),
                 partial_bytes: 0,
                 trace,
+                requested_documents: documents,
                 validated_documents,
                 raw_request,
                 apply_edits,
@@ -1122,6 +1125,7 @@ impl LspRuntime {
                 let result = message.get("result").cloned().unwrap_or(Value::Null);
                 match self
                     .validate_documents_after_query(
+                        &query.requested_documents,
                         &query.validated_documents,
                         &result,
                         query.raw_request,
@@ -1129,7 +1133,7 @@ impl LspRuntime {
                     )
                     .await
                 {
-                    Ok(changed) => {
+                    Ok((changed, failures)) => {
                         self.record_pull_diagnostics(
                             &query.method,
                             query.params.as_ref(),
@@ -1137,6 +1141,9 @@ impl LspRuntime {
                             &query.partial_chunks,
                         );
                         query.synchronization["postResponseChanged"] = Value::Array(changed);
+                        if let Some(reported) = query.synchronization["failures"].as_array_mut() {
+                            reported.extend(failures.iter().map(contract_failure_ref_value));
+                        }
                         let mut output = json!({
                             "result": result,
                             "partialResults": query.partial_chunks,
@@ -1868,12 +1875,14 @@ impl LspRuntime {
 
     async fn validate_documents_after_query(
         &mut self,
+        requested: &[OwnerDocumentInput],
         documents: &[OwnerDocumentInput],
         server_result: &Value,
         raw_request: bool,
         deadline: TokioInstant,
-    ) -> Result<Vec<Value>, ContractFailure> {
+    ) -> Result<(Vec<Value>, Vec<ContractFailure>), ContractFailure> {
         let mut changed = Vec::new();
+        let mut failures = Vec::new();
         for document in documents {
             let outcome = match self.documents.refresh(
                 &document.path,
@@ -1885,7 +1894,14 @@ impl LspRuntime {
                     let pending_events = self.documents.drain_pending_events();
                     self.send_synchronization_events(pending_events, deadline)
                         .await?;
-                    return Err(failure);
+                    if requested
+                        .iter()
+                        .any(|requested| requested.path == document.path)
+                    {
+                        return Err(failure);
+                    }
+                    failures.push(failure);
+                    continue;
                 }
             };
             self.send_synchronization_events(outcome.events, deadline)
@@ -1918,7 +1934,7 @@ impl LspRuntime {
                 });
             }
         }
-        Ok(changed)
+        Ok((changed, failures))
     }
 
     async fn send_synchronization_events(

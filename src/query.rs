@@ -403,7 +403,8 @@ pub(crate) struct DispatchRequest {
     pub(crate) params: Option<Value>,
     /// Native paths that the Owner must explicitly synchronize before raw dispatch.
     pub(crate) synchronized_files: Vec<PathBuf>,
-    /// Whether this named Workspace operation refreshes every Owner-open Document.
+    /// Whether the answer depends on files other than its own, so that every Owner-open Document
+    /// is refreshed first.
     pub(crate) refresh_open_documents: bool,
     /// Raw requests retain post-response staleness as metadata instead of failing.
     pub(crate) raw_request: bool,
@@ -718,7 +719,17 @@ pub(crate) fn compose(
     if let Some(request) = &mut request {
         request.refresh_open_documents = matches!(
             command,
-            QueryCommand::WorkspaceSymbols
+            QueryCommand::Definition
+                | QueryCommand::Declaration
+                | QueryCommand::TypeDefinition
+                | QueryCommand::Implementation
+                | QueryCommand::References
+                | QueryCommand::Hover
+                | QueryCommand::PrepareRename
+                | QueryCommand::Rename
+                | QueryCommand::DocumentDiagnostics
+                | QueryCommand::CodeActions
+                | QueryCommand::WorkspaceSymbols
                 | QueryCommand::WorkspaceDiagnostics
                 | QueryCommand::ExecuteCommand
         );

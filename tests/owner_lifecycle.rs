@@ -894,6 +894,33 @@ impl WriteCaller {
     }
 }
 
+fn owner_endpoint(
+    directory: &std::path::Path,
+    context: Option<&Value>,
+) -> Option<(PathBuf, Value)> {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            if let Some(found) = owner_endpoint(&path, context) {
+                return Some(found);
+            }
+        } else if directory.ends_with(std::path::Path::new("owners").join("endpoints"))
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        {
+            let endpoint: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if context.is_none_or(|context| {
+                endpoint["sessionIdentity"] == context["sessionIdentity"]
+                    && endpoint["ownerGeneration"] == context["ownerGeneration"]
+            }) {
+                return Some((path, endpoint));
+            }
+        }
+    }
+    None
+}
+
 // CLI Queries first enqueue a Capabilities request. Use an authenticated, generation-bound
 // Dispatch for the follower so its admission cannot be mistaken for that preflight.
 struct WriteDispatch {
@@ -907,30 +934,8 @@ impl WriteDispatch {
     }
 
     fn connect_matching(fixture: &Fixture, context: Option<&Value>, deadline: Instant) -> Self {
-        fn endpoint_in(directory: &std::path::Path, context: Option<&Value>) -> Option<Value> {
-            for entry in fs::read_dir(directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    if let Some(endpoint) = endpoint_in(&path, context) {
-                        return Some(endpoint);
-                    }
-                } else if directory.ends_with(std::path::Path::new("owners").join("endpoints"))
-                    && path
-                        .extension()
-                        .is_some_and(|extension| extension == "json")
-                {
-                    let endpoint: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-                    if context.is_none_or(|context| {
-                        endpoint["sessionIdentity"] == context["sessionIdentity"]
-                            && endpoint["ownerGeneration"] == context["ownerGeneration"]
-                    }) {
-                        return Some(endpoint);
-                    }
-                }
-            }
-            None
-        }
-        let endpoint = endpoint_in(fixture._root.path(), context).expect("fixture Owner endpoint");
+        let (_, endpoint) =
+            owner_endpoint(fixture._root.path(), context).expect("fixture Owner endpoint");
         let address = endpoint["address"].as_str().unwrap().parse().unwrap();
         let stream = TcpStream::connect_timeout(
             &address,
@@ -1253,6 +1258,109 @@ fn synchronization_retry_after_postresponse_read_failure_closes_document() {
         retry["context"]["ownerGeneration"],
         started["context"]["ownerGeneration"]
     );
+    synchronization_stop(&fixture);
+}
+
+#[test]
+fn cross_file_query_refreshes_other_open_documents() {
+    let log_root = TempDir::new().unwrap();
+    let log = log_root.path().join("events");
+    let fixture = Fixture::with_server_arguments(&[&format!("--event-log={}", log.display())]);
+    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
+    let other = fixture.workspace.join("other.rs");
+    let asked = fixture.workspace.join("asked.rs");
+    fs::write(&other, "old text\n").unwrap();
+    fs::write(&asked, "asked text\n").unwrap();
+    let uri = |path: &PathBuf| {
+        url::Url::from_file_path(dunce::canonicalize(path).unwrap())
+            .unwrap()
+            .to_string()
+    };
+    let (other_uri, asked_uri) = (uri(&other), uri(&asked));
+    let references = || {
+        fixture.command(&[
+            "references",
+            "--workspace",
+            fixture.workspace.to_str().unwrap(),
+            "--server",
+            "fake",
+            "--file",
+            asked.to_str().unwrap(),
+            "--line",
+            "0",
+            "--column",
+            "0",
+            "--include-declaration",
+            "true",
+        ])
+    };
+    let document_text = |uri: &str, file: Option<&str>| {
+        synchronization_raw(&fixture, "test/document-text", json!({"uri": uri}), file)
+    };
+    let opened = document_text(&other_uri, Some("other.rs"));
+    assert_eq!(opened["result"], "old text\n");
+
+    fs::write(&other, "new text\n").unwrap();
+    let answer = references();
+    // Without `--sync-file` this raw request refreshes nothing itself.
+    assert_eq!(document_text(&other_uri, None)["result"], "new text\n");
+    let events = fs::read_to_string(&log).unwrap();
+    let events = events.lines().collect::<Vec<_>>();
+    assert!(
+        events.ends_with(&[
+            "textDocument/didClose",
+            "textDocument/didOpen",
+            "textDocument/didOpen",
+            "textDocument/references",
+            "test/document-text",
+        ]),
+        "{events:?}"
+    );
+    let shown = answer["context"]["synchronization"]["before"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|document| &document["uri"])
+        .collect::<Vec<_>>();
+    assert_eq!(shown, [&json!(asked_uri), &json!(other_uri)]);
+
+    // Another open Document may vanish while the server works, or before it is asked.
+    let marker = fixture._root.path().join("vanishing-ready");
+    let release = marker.with_extension("resume");
+    let _release = ReleaseWriteGateOnDrop(marker.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut owner = WriteDispatch::connect_matching(&fixture, Some(&opened["context"]), deadline);
+    owner.send_request(
+        json!({
+            "kind": "dispatch", "method": "test/await-file-change",
+            "params": {"marker": marker, "releaseMarker": release},
+            "documents": [synchronization_input(&asked, "asked text\n")],
+            "refresh_open_documents": true,
+            "raw_request": false, "request_timeout_ms": 5000,
+            "trace_protocol": false, "apply_edits": false
+        }),
+        deadline,
+    );
+    wait_for_write_marker(&marker, deadline);
+    fs::remove_file(&other).unwrap();
+    fs::write(&release, "release").unwrap();
+    let during = owner.finish(deadline);
+    assert_eq!(during["ok"], true, "{during}");
+
+    fs::write(&other, "back again\n").unwrap();
+    document_text(&other_uri, Some("other.rs"));
+    fs::remove_file(&other).unwrap();
+    let before = references();
+    for synchronization in [
+        &during["result"]["synchronization"],
+        &before["context"]["synchronization"],
+    ] {
+        let failures = synchronization["failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1, "{synchronization}");
+        assert_eq!(failures[0]["code"], "document_read_failed");
+        assert_eq!(failures[0]["data"]["uri"], other_uri);
+    }
+    assert_eq!(document_text(&other_uri, None)["result"], Value::Null);
     synchronization_stop(&fixture);
 }
 
