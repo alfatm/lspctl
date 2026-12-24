@@ -49,7 +49,7 @@ names the missing files, to be read and passed next time.
 | Subject | Behaviour |
 |---|---|
 | Expected targets | at least one; one the edit does not touch is fine, one that no longer exists is refused |
-| Edits of one file | all computed on its expected bytes; a second operation that changes the output of the first is refused, also when it spells the path differently |
+| Edits of one file | all computed on its expected bytes; a second operation that holds edits is refused, also when it spells the path differently |
 | Create, rename, delete of a file | refused, even on expected files |
 | `rename` | shows every expected file to the server first; its own file must be one of them, and the server must accept Document contents |
 | Size of a `rename` | the expected files must fit `synchronization.max_open_documents` (128 by default) and `synchronization.max_total_text_bytes` together, because the server has to hold them all open |

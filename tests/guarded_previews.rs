@@ -412,6 +412,21 @@ fn preview_edit_refuses_a_second_operation_on_changed_bytes() {
 }
 
 #[test]
+fn preview_edit_accepts_a_repeated_operation_without_edits() {
+    let fixture = Fixture::new(&[]);
+    let uri = fixture.uri("main.rs");
+    let edits = fixture.edit(&["main.rs"])["changes"][&uri].clone();
+    let change =
+        |edits: Value| json!({"textDocument": {"uri": uri, "version": null}, "edits": edits});
+    let edit = json!({"documentChanges": [change(edits), change(json!([]))]});
+
+    let request = fixture.preview_request(edit, json!([fixture.target("main.rs")]));
+    let preview = fixture.call(request);
+
+    assert_eq!(preview["plan"]["operations"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn preview_edit_refuses_resource_operations() {
     let fixture = Fixture::new(&[]);
     let uri = |file: &str| fixture.uri(file);
