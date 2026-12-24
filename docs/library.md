@@ -29,6 +29,7 @@ Owner that is already running.
 |---|---|
 | Relative file | resolved against the Workspace, not the current directory |
 | Threads | calls block; do not make them inside an async runtime |
+| `setup` | judges every declared server as a query would (executable, Trust) and starts none |
 | Edits | `preview_edit` and `rename` create a guarded Preview; `apply` writes it |
 | Empty result | check `Evidence.progress`: a server that is still indexing answers an empty list with success |
 | Open files changed on disk | refreshed before every query that depends on other files; one that cannot be read is listed in `Evidence.refresh_failures` and does not fail the query |

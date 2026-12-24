@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{ParsedInvocation, is_prefixed_hex},
+    configuration::{
+        authorize_server, load_configuration, resolved_user_config_path, select_configured_server,
+    },
     contract::{ContractFailure, INPUT_ERROR_EXIT_CODE, INTERNAL_ERROR_EXIT_CODE},
     mutation::{
         ExpectedDigests, create_guarded_preview, dispatch_mutation_command, missing_targets,
@@ -127,6 +130,28 @@ pub struct QueryResult {
     pub evidence: Evidence,
     pub page: Option<Page>,
     pub diagnostics: Option<DiagnosticState>,
+}
+
+/// Where the configuration comes from, and whether each server it declares could be started.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    /// Need not exist.
+    pub user_config: PathBuf,
+    /// Need not exist.
+    pub project_config: PathBuf,
+    pub servers: Vec<ServerSetup>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerSetup {
+    pub name: String,
+    /// Answers the queries that name neither a server nor a file.
+    pub default: bool,
+    /// Extensions of the files it answers for.
+    pub extensions: Vec<String>,
+    /// The executable a query would start, or the refusal it would give: a missing executable or
+    /// Trust.
+    pub executable: Result<PathBuf, Failure>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -250,6 +275,34 @@ impl Backend {
             "published-diagnostics",
             vec![self.file_option(file), limit_option(limit)],
         )
+    }
+
+    /// Judges every declared server as a query would, and starts none.
+    pub fn setup(&self) -> Result<Setup, Failure> {
+        let configuration = load_configuration(&self.workspace, false)?;
+        let servers = configuration
+            .servers
+            .keys()
+            .map(|name| ServerSetup {
+                name: name.clone(),
+                default: configuration.default_server.as_ref() == Some(name),
+                extensions: configuration
+                    .routes
+                    .iter()
+                    .filter(|route| route.server == *name)
+                    .flat_map(|route| route.extensions.clone())
+                    .collect(),
+                executable: select_configured_server(&configuration, name)
+                    .and_then(|server| authorize_server(&configuration, server))
+                    .map(|authorized| authorized.executable)
+                    .map_err(Failure::from),
+            })
+            .collect();
+        Ok(Setup {
+            user_config: resolved_user_config_path()?,
+            project_config: configuration.project_path,
+            servers,
+        })
     }
 
     /// Live Owners of this Workspace, and of the selected server when one was given.

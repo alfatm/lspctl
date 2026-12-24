@@ -158,3 +158,59 @@ fn build_info_agrees_with_the_version_command() {
         assert_eq!(&version["result"][name], value, "{name}");
     }
 }
+
+#[test]
+fn setup_judges_every_server_and_starts_none() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.workspace.join(".lspctl.toml"),
+        format!(
+            "version = 1\n[servers.absent]\nexecutable = \"/nonexistent/server\"\n[servers.untrusted]\nexecutable = {:?}\n",
+            env!("CARGO_BIN_EXE_lspctl-fake-server")
+        ),
+    )
+    .unwrap();
+
+    let output = fixture
+        .command(&embedded_executable())
+        .arg("--call")
+        .arg(&fixture.workspace)
+        .arg(json!({"call": "setup"}).to_string())
+        .output()
+        .unwrap();
+
+    let executable = Path::new(env!("CARGO_BIN_EXE_lspctl-fake-server"));
+    let server = |name: &str, extensions: Value, executable: Value, refusal: Value| {
+        json!({
+            "name": name,
+            "default": false,
+            "extensions": extensions,
+            "executable": executable,
+            "refusal": refusal,
+        })
+    };
+    assert_eq!(
+        success(output),
+        json!([
+            server(
+                "absent",
+                json!([]),
+                Value::Null,
+                json!("server_executable_unavailable")
+            ),
+            server(
+                "fake",
+                json!([".rs"]),
+                json!(executable.canonicalize().unwrap()),
+                Value::Null
+            ),
+            server(
+                "untrusted",
+                json!([]),
+                Value::Null,
+                json!("project_trust_required")
+            ),
+        ])
+    );
+    assert!(!fixture.root.path().join("state/lspctl/owners").exists());
+}

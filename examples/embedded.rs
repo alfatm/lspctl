@@ -94,6 +94,18 @@ fn call(workspace: &OsString, request: &OsString) -> Result<Value, Failure> {
             let answer = backend.document_symbols(Path::new(text("file")))?;
             Ok(evidence_json(&answer.evidence))
         }
+        "setup" => backend.setup().map(|setup| {
+            let server = |server: lspctl::ServerSetup| {
+                json!({
+                    "name": server.name,
+                    "default": server.default,
+                    "extensions": server.extensions,
+                    "executable": server.executable.as_ref().ok(),
+                    "refusal": server.executable.as_ref().err().map(|failure| &failure.code),
+                })
+            };
+            json!(setup.servers.into_iter().map(server).collect::<Vec<_>>())
+        }),
         "preview_edit" => backend
             .preview_edit(
                 &request["edit"],
