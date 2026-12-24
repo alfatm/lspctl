@@ -95,6 +95,11 @@ pub struct Evidence {
     /// The encoding of every position inside the result.
     pub position_encoding: PositionEncoding,
     pub documents: Vec<DocumentEvidence>,
+    /// Work the server reported as running when it answered: an empty result may then be
+    /// incomplete.
+    pub progress: Vec<Value>,
+    /// Open Documents that could not be read again, so the server no longer holds them.
+    pub refresh_failures: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +180,7 @@ impl Backend {
     }
 
     pub fn capabilities(&self) -> Result<QueryResult, Failure> {
-        self.query("capabilities", vec![])
+        self.query("capabilities", vec![("--raw", OsString::new())])
     }
 
     pub fn document_symbols(&self, file: &Path) -> Result<QueryResult, Failure> {
@@ -377,6 +382,17 @@ fn query_result(envelope: Value) -> Result<QueryResult, Failure> {
         })
     })
     .collect::<Result<Vec<_>, Failure>>()?;
+    let progress = envelope
+        .pointer("/context/serverProgress")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let refresh_failures = field(
+        &envelope,
+        "/context/synchronization/failures",
+        Value::as_array,
+    )?
+    .clone();
     let evidence = Evidence {
         workspace_uri: string_at(&envelope, "/context/workspaceUri")?,
         server: string_at(&envelope, "/context/server")?,
@@ -384,6 +400,8 @@ fn query_result(envelope: Value) -> Result<QueryResult, Failure> {
         owner_generation: string_at(&envelope, "/context/ownerGeneration")?,
         position_encoding,
         documents,
+        progress,
+        refresh_failures,
     };
     let page = envelope.get("page").map(page).transpose()?;
     let diagnostics = envelope
