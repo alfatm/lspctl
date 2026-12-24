@@ -51,6 +51,13 @@ use owner_protocol::{
 };
 use owner_runtime::{OwnerBootstrap, read_launch_settings, run_owner};
 
+/// How long an Owner may answer nothing before it counts as hung. Longer than its handshake timeout,
+/// because connections that send nothing can hold back every other one for that long.
+const OWNER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
+const OWNER_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const OWNER_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const OWNER_NOT_RESPONDING: &str = "owner_not_responding";
+
 /// Dispatches session lifecycle commands without starting an Owner during discovery.
 pub(crate) fn dispatch_session_command(
     invocation: &ParsedInvocation,
@@ -108,12 +115,19 @@ pub(crate) fn dispatch_guarded_rename(
 pub(crate) fn live_owner_generation(
     session_identity: &str,
 ) -> Result<Option<String>, ContractFailure> {
-    let endpoint_path = OwnerStatePaths::new()?.endpoint_path(session_identity);
-    let Some(endpoint) = read_endpoint(&endpoint_path) else {
+    let paths = OwnerStatePaths::new()?;
+    let Some(endpoint) = read_endpoint(&paths.endpoint_path(session_identity)) else {
         return Ok(None);
     };
-    let alive = run_async(probe_endpoint(&endpoint)).is_ok();
-    Ok(alive.then_some(endpoint.owner_generation))
+    let answer = run_async(probe_endpoint(&endpoint, OWNER_SILENCE_LIMIT));
+    if answer.is_ok() {
+        return Ok(Some(endpoint.owner_generation));
+    }
+    let gone = owner_lock_is_free(&paths.owner_lock_path(session_identity));
+    if gone {
+        return Ok(None);
+    }
+    Err(owner_unavailable(session_identity, OWNER_NOT_RESPONDING))
 }
 
 async fn dispatch_owner_query(
@@ -146,11 +160,12 @@ async fn dispatch_owner_query(
     let request_timeout = parse_duration(&server.request_timeout);
     let authorized = authorize_server(&configuration, server)?;
     let trace_protocol = invocation.has_option("--trace-protocol");
-    let endpoint = connect_or_start_owner(&configuration, &authorized, trace_protocol).await?;
+    let endpoint =
+        connect_or_start_owner(&configuration, &authorized, trace_protocol, queue_deadline).await?;
     let owner_capabilities = send_owner_request_with_queue_deadline(
         &endpoint,
         OwnerRequest::Capabilities,
-        queue_deadline_remaining(queue_deadline)?,
+        queue_deadline,
     )
     .await?;
     let capabilities = Capabilities::from_owner_result(&owner_capabilities);
@@ -220,7 +235,7 @@ async fn dispatch_owner_query(
             OwnerRequest::Diagnostics {
                 documents: synchronized,
             },
-            queue_deadline_remaining(queue_deadline)?,
+            queue_deadline,
         )
         .await?;
         let document_versions = first_state["documentVersions"].clone();
@@ -255,7 +270,7 @@ async fn dispatch_owner_query(
                     OwnerRequest::Diagnostics {
                         documents: Vec::new(),
                     },
-                    queue_deadline_remaining(queue_deadline)?,
+                    queue_deadline,
                 )
                 .await?;
                 diagnostics.import_state(&state["state"]);
@@ -359,7 +374,7 @@ fn require_text_synchronization(
 }
 
 #[derive(Clone, Copy)]
-struct QueueDeadline {
+pub(crate) struct QueueDeadline {
     started: Instant,
     duration: Duration,
 }
@@ -371,17 +386,15 @@ impl QueueDeadline {
             duration,
         }
     }
-}
 
-fn queue_deadline_remaining(
-    deadline: Option<QueueDeadline>,
-) -> Result<Option<Duration>, ContractFailure> {
-    let Some(deadline) = deadline else {
-        return Ok(None);
-    };
-    let elapsed = deadline.started.elapsed();
-    let Some(remaining) = deadline.duration.checked_sub(elapsed) else {
-        return Err(ContractFailure {
+    fn remaining(&self) -> Result<Duration, ContractFailure> {
+        self.duration
+            .checked_sub(self.started.elapsed())
+            .ok_or_else(|| self.exceeded())
+    }
+
+    fn exceeded(&self) -> ContractFailure {
+        ContractFailure {
             exit_code: 4,
             category: "unavailable",
             code: "queue_deadline_exceeded",
@@ -391,12 +404,11 @@ fn queue_deadline_remaining(
             delivery: "not_sent",
             retry: "safe",
             data: json!({
-                "deadline": format_duration(deadline.duration),
-                "waitedMs": elapsed.as_millis() as u64
+                "deadline": format_duration(self.duration),
+                "waitedMs": self.started.elapsed().as_millis() as u64
             }),
-        });
-    };
-    Ok(Some(remaining))
+        }
+    }
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -498,10 +510,15 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                 ));
             }
         }
-        let queue_deadline =
-            queue_deadline_remaining(self.queue_deadline).map_err(DispatchFailure::from)?;
+        // What the Owner itself allows a dispatched request, so that its own answer comes first.
+        let answer_time = self
+            .request_timeout
+            .saturating_add(parse_duration(
+                &self.configuration.session.cancellation_grace,
+            ))
+            .saturating_add(OWNER_SILENCE_LIMIT);
         let response = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(exchange_owner_request_with_queue_deadline(
+            tokio::runtime::Handle::current().block_on(exchange_owner_request(
                 self.endpoint,
                 OwnerRequest::Dispatch {
                     method: request.method,
@@ -513,7 +530,8 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                     trace_protocol: request.trace_protocol,
                     apply_edits: request.apply_edits,
                 },
-                queue_deadline,
+                self.queue_deadline,
+                answer_time,
             ))
         })
         .map_err(DispatchFailure::from)?;
@@ -617,29 +635,78 @@ pub(crate) async fn connect_or_start_owner(
     configuration: &LoadedConfiguration,
     authorized: &AuthorizedServer,
     trace_initialization: bool,
+    queue_deadline: Option<QueueDeadline>,
 ) -> Result<OwnerEndpoint, ContractFailure> {
     let paths = OwnerStatePaths::new()?;
-    if let Some(endpoint) = read_endpoint(&paths.endpoint_path(&authorized.session_identity))
-        && probe_endpoint(&endpoint).await.is_ok()
-    {
+    let endpoint_path = paths.endpoint_path(&authorized.session_identity);
+    let owner_lock_path = paths.owner_lock_path(&authorized.session_identity);
+    let answering = answering_owner(&endpoint_path).await;
+    if let Some(endpoint) = answering {
         require_same_build(&endpoint)?;
         return Ok(endpoint);
     }
     reauthorize_project_launch(configuration, authorized)?;
-    let startup_timeout = parse_duration(&configuration.session.owner_startup_timeout);
+    let limit = Instant::now() + parse_duration(&configuration.session.owner_startup_timeout);
+    let limit = queue_deadline
+        .and_then(|deadline| deadline.started.checked_add(deadline.duration))
+        .map_or(limit, |deadline| deadline.min(limit));
+    let expired = |reason: &str| {
+        queue_deadline
+            .and_then(|deadline| deadline.remaining().err())
+            .unwrap_or_else(|| owner_unavailable(&authorized.session_identity, reason))
+    };
     let startup_lock_path = paths.startup_lock_path(&authorized.session_identity);
-    let startup_lock = acquire_startup_lock(&startup_lock_path, startup_timeout)?;
-    if let Some(endpoint) = read_endpoint(&paths.endpoint_path(&authorized.session_identity))
-        && probe_endpoint(&endpoint).await.is_ok()
-    {
-        drop(startup_lock);
-        require_same_build(&endpoint)?;
-        return Ok(endpoint);
+    let Some(_startup_lock) = acquire_startup_lock(&startup_lock_path, limit)? else {
+        return Err(expired("startup_lock_deadline_exceeded"));
+    };
+    let mut launched = false;
+    while Instant::now() < limit {
+        let answering = answering_owner(&endpoint_path).await;
+        if let Some(endpoint) = answering {
+            require_same_build(&endpoint)?;
+            return Ok(endpoint);
+        }
+        if launched {
+            let failure = read_endpoint(&endpoint_path)
+                .filter(|endpoint| endpoint.state == "failed")
+                .and_then(|endpoint| endpoint.failure);
+            if let Some(failure) = failure {
+                let _ = fs::remove_file(&endpoint_path);
+                return Err(contract_failure_from_owner(failure));
+            }
+        } else {
+            // An Owner that holds the lock is alive, however slow: a second one could only exit.
+            let gone = owner_lock_is_free(&owner_lock_path);
+            if gone {
+                // Left behind by an earlier Owner, it would be read as the answer of the new one.
+                let _ = fs::remove_file(&endpoint_path);
+                launch_owner(configuration, authorized, trace_initialization, &paths)?;
+                launched = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    Err(expired(if launched {
+        "startup_deadline_exceeded"
+    } else {
+        OWNER_NOT_RESPONDING
+    }))
+}
+
+async fn answering_owner(endpoint_path: &Path) -> Option<OwnerEndpoint> {
+    let endpoint = read_endpoint(endpoint_path).filter(|endpoint| endpoint.state != "failed")?;
+    let answer = probe_endpoint(&endpoint, OWNER_PROBE_TIMEOUT).await;
+    answer.is_ok().then_some(endpoint)
+}
+
+fn launch_owner(
+    configuration: &LoadedConfiguration,
+    authorized: &AuthorizedServer,
+    trace_initialization: bool,
+    paths: &OwnerStatePaths,
+) -> Result<(), ContractFailure> {
     let generation = format!("gen_{}", random_hex(16)?);
     let token = random_hex(32)?;
-    let endpoint_path = paths.endpoint_path(&authorized.session_identity);
-    let owner_lock_path = paths.owner_lock_path(&authorized.session_identity);
     let launch_path = paths.launch_path(&generation);
     let launch = OwnerLaunchSettings {
         session_identity: authorized.session_identity.clone(),
@@ -680,43 +747,10 @@ pub(crate) async fn connect_or_start_owner(
     spawn_detached_owner(
         authorized,
         &configuration.workspace,
-        &endpoint_path,
-        &owner_lock_path,
+        &paths.endpoint_path(&authorized.session_identity),
+        &paths.owner_lock_path(&authorized.session_identity),
         &launch_path,
-    )?;
-    let deadline = Instant::now() + startup_timeout;
-    while Instant::now() < deadline {
-        if let Some(endpoint) = read_endpoint(&endpoint_path) {
-            if endpoint.state == "failed" {
-                let failure = endpoint.failure.unwrap_or_else(|| {
-                    json!({
-                        "category": "query",
-                        "code": "initialization_failed",
-                        "message": "The language server failed to initialize.",
-                        "stage": "initialize",
-                        "delivery": "not_sent",
-                        "retry": "after_change",
-                        "data": {"server": authorized.server.name, "reason": "owner_initialization_failed"}
-                    })
-                });
-                let _ = fs::remove_file(&endpoint_path);
-                drop(startup_lock);
-                return Err(contract_failure_from_owner(failure));
-            }
-            if endpoint.session_identity == authorized.session_identity
-                && probe_endpoint(&endpoint).await.is_ok()
-            {
-                drop(startup_lock);
-                return Ok(endpoint);
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    drop(startup_lock);
-    Err(owner_unavailable(
-        &authorized.session_identity,
-        "startup_deadline_exceeded",
-    ))
+    )
 }
 
 /// Builds with one protocol version may still answer differently. The Owner is left running,
@@ -862,7 +896,7 @@ async fn restart_session(invocation: &ParsedInvocation) -> Result<Value, Contrac
         parse_duration(&configuration.session.owner_startup_timeout),
     )
     .await?;
-    let replacement = connect_or_start_owner(&configuration, &authorized, false).await?;
+    let replacement = connect_or_start_owner(&configuration, &authorized, false, None).await?;
     Ok(success_envelope(
         invocation.command_path(),
         json!({
@@ -883,7 +917,8 @@ async fn wait_for_owner_exit(
     loop {
         match read_endpoint(&endpoint_path) {
             Some(current) if current.owner_generation != endpoint.owner_generation => {
-                if probe_endpoint(&current).await.is_ok() {
+                let answer = probe_endpoint(&current, OWNER_PROBE_TIMEOUT).await;
+                if answer.is_ok() {
                     return Ok(());
                 }
             }
@@ -964,7 +999,8 @@ async fn live_endpoints() -> Result<Vec<OwnerEndpoint>, ContractFailure> {
         if endpoint.session_identity != identity {
             continue;
         }
-        if probe_endpoint(&endpoint).await.is_ok() {
+        let answer = probe_endpoint(&endpoint, OWNER_PROBE_TIMEOUT).await;
+        if answer.is_ok() {
             endpoints.push(endpoint);
         } else {
             remove_dead_endpoint(&path, &paths.owner_lock_path(identity));
@@ -1040,14 +1076,21 @@ pub(crate) fn refresh_workspace_owners(
     })
 }
 
-async fn probe_endpoint(endpoint: &OwnerEndpoint) -> Result<(), ContractFailure> {
-    let status = tokio::time::timeout(
-        Duration::from_millis(500),
-        send_owner_request(endpoint, OwnerRequest::Status),
-    )
-    .await
-    .map_err(|_| owner_unavailable(&endpoint.session_identity, "probe_timed_out"))??;
-    if status["ownerGeneration"] == endpoint.owner_generation {
+async fn probe_endpoint(
+    endpoint: &OwnerEndpoint,
+    timeout: Duration,
+) -> Result<(), ContractFailure> {
+    let mut sent = false;
+    let status = exchange_frames(endpoint, OwnerRequest::Status, None, &mut sent);
+    let status = tokio::time::timeout(timeout, status)
+        .await
+        .map_err(|_| owner_unavailable(&endpoint.session_identity, "probe_timed_out"))?
+        .map_err(|error| owner_unavailable(&endpoint.session_identity, &error.to_string()))?;
+    let generation = status
+        .result
+        .as_ref()
+        .map(|status| &status["ownerGeneration"]);
+    if generation.is_some_and(|generation| generation == &endpoint.owner_generation) {
         Ok(())
     } else {
         Err(owner_unavailable(
@@ -1067,10 +1110,10 @@ async fn send_owner_request(
 async fn send_owner_request_with_queue_deadline(
     endpoint: &OwnerEndpoint,
     request: OwnerRequest,
-    queue_deadline: Option<Duration>,
+    queue_deadline: Option<QueueDeadline>,
 ) -> Result<Value, ContractFailure> {
     let response =
-        exchange_owner_request_with_queue_deadline(endpoint, request, queue_deadline).await?;
+        exchange_owner_request(endpoint, request, queue_deadline, Duration::ZERO).await?;
     if response.ok {
         Ok(response.result.unwrap_or(Value::Null))
     } else {
@@ -1080,10 +1123,14 @@ async fn send_owner_request_with_queue_deadline(
     }
 }
 
-async fn exchange_owner_request_with_queue_deadline(
+/// Ends with the answer, with an Owner that fell silent, or `answer_time` after the deadline. A
+/// request that was sent and may have had an effect then fails with uncertain delivery; nothing is
+/// sent twice.
+async fn exchange_owner_request(
     endpoint: &OwnerEndpoint,
     request: OwnerRequest,
-    queue_deadline: Option<Duration>,
+    queue_deadline: Option<QueueDeadline>,
+    answer_time: Duration,
 ) -> Result<OwnerResponse, ContractFailure> {
     if endpoint.owner_protocol_version != OWNER_PROTOCOL_VERSION {
         return Err(ContractFailure {
@@ -1101,9 +1148,43 @@ async fn exchange_owner_request_with_queue_deadline(
             }),
         });
     }
-    let mut stream = TcpStream::connect(&endpoint.address)
-        .await
-        .map_err(|error| owner_transport_failure(endpoint, &error))?;
+    let remaining = queue_deadline
+        .map(|deadline| deadline.remaining())
+        .transpose()?;
+    let has_effect = request.has_effect();
+    let mut sent = false;
+    let expired = async {
+        match remaining {
+            Some(remaining) => tokio::time::sleep(remaining.saturating_add(answer_time)).await,
+            None => std::future::pending().await,
+        }
+    };
+    let (reason, deadline) = tokio::select! {
+        biased;
+        response = exchange_frames(endpoint, request, remaining, &mut sent) => match response {
+            Ok(response) => return Ok(response),
+            Err(error) => (error.to_string(), None),
+        },
+        () = owner_silence(endpoint) => (OWNER_NOT_RESPONDING.to_owned(), None),
+        () = expired => (OWNER_NOT_RESPONDING.to_owned(), queue_deadline),
+    };
+    let uncertain = sent && has_effect;
+    if let Some(deadline) = deadline
+        && !uncertain
+    {
+        return Err(deadline.exceeded());
+    }
+    Err(owner_exchange_failure(endpoint, &reason, uncertain))
+}
+
+/// Sets `sent` once the whole request is on its way: a part of one is never acted on.
+async fn exchange_frames(
+    endpoint: &OwnerEndpoint,
+    request: OwnerRequest,
+    queue_deadline: Option<Duration>,
+    sent: &mut bool,
+) -> io::Result<OwnerResponse> {
+    let mut stream = TcpStream::connect(&endpoint.address).await?;
     let authenticated = AuthenticatedOwnerRequest {
         owner_protocol_version: OWNER_PROTOCOL_VERSION,
         session_identity: endpoint.session_identity.clone(),
@@ -1112,21 +1193,33 @@ async fn exchange_owner_request_with_queue_deadline(
         queue_deadline_ms: queue_deadline.map(|deadline| deadline.as_millis() as u64),
         request,
     };
-    write_owner_message(&mut stream, &authenticated)
-        .await
-        .map_err(|error| owner_transport_failure(endpoint, &error))?;
-    let response: OwnerResponse = read_owner_message(&mut stream)
-        .await
-        .map_err(|error| owner_transport_failure(endpoint, &error))?;
+    write_owner_message(&mut stream, &authenticated).await?;
+    *sent = true;
+    let response: OwnerResponse = read_owner_message(&mut stream).await?;
     if response.owner_protocol_version != OWNER_PROTOCOL_VERSION
         || response.owner_generation != endpoint.owner_generation
     {
-        return Err(owner_unavailable(
-            &endpoint.session_identity,
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
             "response_identity_mismatch",
         ));
     }
     Ok(response)
+}
+
+/// Completes when the Owner has answered no status request for `OWNER_SILENCE_LIMIT`. A live Owner
+/// answers one at any time, also while a long request runs, so no request needs a time limit of its
+/// own.
+async fn owner_silence(endpoint: &OwnerEndpoint) {
+    let mut answered = Instant::now();
+    while answered.elapsed() < OWNER_SILENCE_LIMIT {
+        tokio::time::sleep(OWNER_PROBE_INTERVAL).await;
+        let patience = OWNER_SILENCE_LIMIT.saturating_sub(answered.elapsed());
+        let answer = probe_endpoint(endpoint, patience).await;
+        if answer.is_ok() {
+            answered = Instant::now();
+        }
+    }
 }
 
 /// Whether this executable answers the hidden `__owner` argument.
@@ -1302,7 +1395,11 @@ impl OwnerStatePaths {
     }
 }
 
-fn acquire_startup_lock(path: &Path, timeout: Duration) -> Result<std::fs::File, ContractFailure> {
+/// `None` when another client still holds it at `limit`.
+fn acquire_startup_lock(
+    path: &Path,
+    limit: Instant,
+) -> Result<Option<std::fs::File>, ContractFailure> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1321,13 +1418,13 @@ fn acquire_startup_lock(path: &Path, timeout: Duration) -> Result<std::fs::File,
             &format!("startup_lock_permissions_failed: {error}"),
         )
     })?;
-    let deadline = Instant::now() + timeout;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < limit => {
                 thread::sleep(Duration::from_millis(10))
             }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(error) => {
                 return Err(owner_unavailable(
                     "sid_0000000000000000000000000000000000000000000000000000000000000000",
@@ -1489,7 +1586,11 @@ fn owner_unavailable(identity: &str, reason: &str) -> ContractFailure {
     }
 }
 
-fn owner_transport_failure(endpoint: &OwnerEndpoint, error: &io::Error) -> ContractFailure {
+fn owner_exchange_failure(
+    endpoint: &OwnerEndpoint,
+    reason: &str,
+    uncertain: bool,
+) -> ContractFailure {
     OwnerStatePaths::new()
         .ok()
         .and_then(|paths| read_endpoint(&paths.endpoint_path(&endpoint.session_identity)))
@@ -1501,7 +1602,18 @@ fn owner_transport_failure(endpoint: &OwnerEndpoint, error: &io::Error) -> Contr
         })
         .and_then(|current| current.failure)
         .map(contract_failure_from_owner)
-        .unwrap_or_else(|| owner_unavailable(&endpoint.session_identity, &error.to_string()))
+        .unwrap_or_else(|| {
+            let mut failure = owner_unavailable(&endpoint.session_identity, reason);
+            if uncertain {
+                failure.message =
+                    "The background Owner gave no valid answer to a request it may have received."
+                        .to_owned();
+                failure.stage = "await_response";
+                failure.delivery = "uncertain";
+                failure.retry = "unsafe";
+            }
+            failure
+        })
 }
 
 fn session_selection_failure(reason: &str, candidates: Vec<String>) -> ContractFailure {

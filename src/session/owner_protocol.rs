@@ -74,6 +74,17 @@ pub(crate) enum OwnerRequest {
     },
 }
 
+impl OwnerRequest {
+    /// Whether its sender must be told when it may have been carried out. Synchronized Documents
+    /// alone are no effect: the next query synchronizes them again.
+    pub(crate) fn has_effect(&self) -> bool {
+        matches!(
+            self,
+            Self::Dispatch { .. } | Self::RefreshDocuments { .. } | Self::Stop { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OwnerDocumentInput {
