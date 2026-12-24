@@ -172,6 +172,7 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                         "positionEncoding": "utf-16",
                         "textDocumentSync": {"openClose": true},
                         "definitionProvider": true,
+                        "implementationProvider": true,
                         "referencesProvider": true,
                         "hoverProvider": true,
                         "documentSymbolProvider": true,
@@ -205,6 +206,16 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
             | Some("textDocument/formatting")
             | Some("textDocument/codeAction") => {
                 if result(&mut output, &message, json!([]), scenario).is_err() {
+                    return ExitCode::from(1);
+                }
+            }
+            Some("textDocument/implementation") => {
+                let start = json!({"line": 0, "character": 0});
+                let location = json!({
+                    "uri": message["params"]["textDocument"]["uri"],
+                    "range": {"start": start, "end": start}
+                });
+                if result(&mut output, &message, location, scenario).is_err() {
                     return ExitCode::from(1);
                 }
             }

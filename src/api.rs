@@ -193,6 +193,22 @@ impl Backend {
         self.query("definition", self.position_options(file, at))
     }
 
+    pub fn declaration(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
+        self.query("declaration", self.position_options(file, at))
+    }
+
+    pub fn type_definition(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
+        self.query("type-definition", self.position_options(file, at))
+    }
+
+    pub fn implementation(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
+        self.query("implementation", self.position_options(file, at))
+    }
+
+    pub fn prepare_rename(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
+        self.query("prepare-rename", self.position_options(file, at))
+    }
+
     pub fn hover(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
         self.query("hover", self.position_options(file, at))
     }
