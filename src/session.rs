@@ -15,7 +15,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -658,11 +657,15 @@ pub(crate) async fn connect_or_start_owner(
             .unwrap_or_else(|| owner_unavailable(&authorized.session_identity, reason))
     };
     let startup_lock_path = paths.startup_lock_path(&authorized.session_identity);
-    let Some(_startup_lock) = acquire_startup_lock(&startup_lock_path, limit)? else {
-        return Err(expired("startup_lock_deadline_exceeded"));
-    };
+    let startup_lock = open_startup_lock(&startup_lock_path)?;
+    let mut may_launch = false;
     let mut launched = false;
     while Instant::now() < limit {
+        if !may_launch {
+            may_launch = try_startup_lock(&startup_lock)?;
+        }
+        // Also without the lock: its holder may be stopped while an Owner is there to be used. And
+        // after the lock was taken: its last holder may have started one.
         let answering = answering_owner(&endpoint_path).await;
         if let Some(endpoint) = answering {
             require_same_build(&endpoint)?;
@@ -676,7 +679,7 @@ pub(crate) async fn connect_or_start_owner(
                 let _ = fs::remove_file(&endpoint_path);
                 return Err(contract_failure_from_owner(failure));
             }
-        } else {
+        } else if may_launch {
             // An Owner that holds the lock is alive, however slow: a second one could only exit.
             let gone = remove_dead_endpoint(&endpoint_path, &owner_lock_path);
             if gone {
@@ -688,8 +691,10 @@ pub(crate) async fn connect_or_start_owner(
     }
     Err(expired(if launched {
         "startup_deadline_exceeded"
-    } else {
+    } else if may_launch {
         OWNER_NOT_RESPONDING
+    } else {
+        "startup_lock_deadline_exceeded"
     }))
 }
 
@@ -1397,11 +1402,7 @@ impl OwnerStatePaths {
     }
 }
 
-/// `None` when another client still holds it at `limit`.
-fn acquire_startup_lock(
-    path: &Path,
-    limit: Instant,
-) -> Result<Option<std::fs::File>, ContractFailure> {
+fn open_startup_lock(path: &Path) -> Result<std::fs::File, ContractFailure> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1420,20 +1421,17 @@ fn acquire_startup_lock(
             &format!("startup_lock_permissions_failed: {error}"),
         )
     })?;
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < limit => {
-                thread::sleep(Duration::from_millis(10))
-            }
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-            Err(error) => {
-                return Err(owner_unavailable(
-                    "sid_0000000000000000000000000000000000000000000000000000000000000000",
-                    &error.to_string(),
-                ));
-            }
-        }
+    Ok(file)
+}
+
+fn try_startup_lock(file: &std::fs::File) -> Result<bool, ContractFailure> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(error) => Err(owner_unavailable(
+            "sid_0000000000000000000000000000000000000000000000000000000000000000",
+            &error.to_string(),
+        )),
     }
 }
 
@@ -1649,6 +1647,8 @@ fn run_async<F: std::future::Future>(future: F) -> F::Output {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     #[test]

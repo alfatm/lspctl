@@ -437,6 +437,32 @@ fn idle_owner_that_shuts_down_takes_no_request_and_the_next_one_replaces_it() {
 }
 
 #[test]
+fn client_that_waits_for_the_startup_lock_finds_a_healthy_owner() {
+    let fixture = Fixture::with_configuration("[session]\nowner_startup_timeout = \"5s\"\n");
+    let workspace = fixture.workspace();
+    success(fixture.spawn_text_query(&workspace));
+    let (endpoint, record) = fixture.endpoint();
+    let identity = record["sessionIdentity"].as_str().unwrap();
+    let locks = fixture.root.path().join("state/lspctl/owners/locks");
+    let startup_lock = fs::File::create(locks.join(format!("{identity}.startup.lock"))).unwrap();
+    // Held to the end, as by a stopped client that was about to start the Owner.
+    startup_lock.lock().unwrap();
+    let hidden = fixture.root.path().join("hidden");
+    fs::rename(&endpoint, &hidden).unwrap();
+
+    let waiting = fixture.spawn_text_query(&workspace);
+    // Long enough for the client to look for an Owner and then wait for the lock.
+    thread::sleep(Duration::from_millis(500));
+    fs::rename(&hidden, &endpoint).unwrap();
+
+    let answer = success(waiting);
+    assert_eq!(
+        answer["context"]["ownerGeneration"],
+        record["ownerGeneration"]
+    );
+}
+
+#[test]
 fn stopped_owner_ends_the_request_it_holds_with_uncertain_delivery() {
     let fixture = Fixture::new();
     let held = fixture.spawn_held_request();
