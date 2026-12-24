@@ -154,6 +154,18 @@ impl Fixture {
         assert_eq!(unsafe { libc::kill(owners[0], signal) }, 0);
     }
 
+    /// `kill` returns while threads of the Owner still run, and one of them may answer a client.
+    fn stop_owner(&self) {
+        self.signal_owner(libc::SIGSTOP);
+        let tasks = PathBuf::from(format!("/proc/{}/task", self.owners()[0]));
+        wait_until("every thread of the Owner is stopped", || {
+            fs::read_dir(&tasks).unwrap().all(|task| {
+                let status = fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+                status.contains("State:\tT")
+            })
+        });
+    }
+
     fn dispatched(&self, method: &str) -> usize {
         let events = fs::read_to_string(self.root.path().join("events.log")).unwrap();
         events.lines().filter(|event| *event == method).count()
@@ -348,7 +360,7 @@ fn client_that_is_not_admitted_waits_until_its_deadline() {
 fn stopped_owner_ends_the_request_it_holds_with_uncertain_delivery() {
     let fixture = Fixture::new();
     let held = fixture.spawn_held_request();
-    fixture.signal_owner(libc::SIGSTOP);
+    fixture.stop_owner();
 
     assert_eq!(
         failure(held, SILENCE + SLACK),
@@ -414,7 +426,7 @@ fn apply_against_a_stopped_owner_is_refused_and_writes_once_afterwards() {
     let apply = json!({"call": "apply", "id": renamed["previewId"]});
     assert!(apply["id"].is_string(), "{renamed}");
 
-    fixture.signal_owner(libc::SIGSTOP);
+    fixture.stop_owner();
     let started = Instant::now();
     let refused = fixture.embedded(apply.clone());
     assert!(started.elapsed() < SILENCE + SLACK);
