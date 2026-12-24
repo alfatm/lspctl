@@ -32,7 +32,10 @@ use crate::{
         select_server,
     },
     contract::ContractFailure,
-    mutation::{ExpectedDigests, GuardRequest, require_observed},
+    mutation::{
+        ExpectedDigests, GuardRequest, refuse_server_edits, require_observed, require_open_limit,
+        require_shown, synchronized_documents,
+    },
     query::{
         Capabilities, DispatchFailure, DispatchRequest, DispatchResponse, PreviewCreator,
         PreviewProposal, QueryContext, QueryExecutionFailure, SessionDispatcher, compose, execute,
@@ -163,11 +166,12 @@ async fn dispatch_owner_query(
     let mut document = if let Some(path) = invocation.option_path("--file") {
         let path =
             validate_document_scope(&workspace, &path, invocation.has_option("--server"), false)?;
-        let language_id = crate::configuration::document_language_id(
+        let language_id = document_language_id(
             &configuration,
             &authorized.server.name,
             &path,
             invocation.option_string("--language-id").as_deref(),
+            expected,
         )?;
         let mut documents = DocumentStore::new(
             configuration.synchronization.max_open_documents,
@@ -422,7 +426,17 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
         &mut self,
         mut request: DispatchRequest,
     ) -> Result<DispatchResponse, DispatchFailure> {
+        if let Some(expected) = self.expected {
+            require_open_limit(
+                "openDocuments",
+                "synchronization.max_open_documents",
+                self.configuration.synchronization.max_open_documents,
+                expected.len() as u64,
+            )
+            .map_err(DispatchFailure::from)?;
+        }
         let mut synchronized = Vec::new();
+        let mut text_bytes = 0_u64;
         for path in &request.synchronized_files {
             let path = validate_document_scope(
                 self.workspace,
@@ -431,11 +445,12 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                 false,
             )
             .map_err(DispatchFailure::from)?;
-            let language_id = crate::configuration::document_language_id(
+            let language_id = document_language_id(
                 self.configuration,
                 self.server,
                 &path,
                 self.explicit_language_id.as_deref(),
+                self.expected,
             )
             .map_err(DispatchFailure::from)?;
             let snapshot = self
@@ -443,6 +458,7 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                 .refresh(&path, &language_id, self.text_synchronization)
                 .map_err(DispatchFailure::from)?
                 .snapshot;
+            text_bytes = text_bytes.saturating_add(snapshot.text.len() as u64);
             synchronized.push(owner_protocol::OwnerDocumentInput {
                 path: snapshot.path,
                 language_id: snapshot.language_id,
@@ -458,6 +474,13 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                         Some(document.expected_digest.as_str()),
                     )
                 }),
+            )
+            .map_err(DispatchFailure::from)?;
+            require_open_limit(
+                "totalTextBytes",
+                "synchronization.max_total_text_bytes",
+                self.configuration.synchronization.max_total_text_bytes,
+                text_bytes,
             )
             .map_err(DispatchFailure::from)?;
         }
@@ -497,9 +520,15 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
         let mut response = if response.ok {
             response.result.unwrap_or(Value::Null)
         } else {
-            return Err(dispatch_failure_from_owner(
-                response.error.unwrap_or_else(|| json!({})),
-            ));
+            let mut failure =
+                dispatch_failure_from_owner(response.error.unwrap_or_else(|| json!({})));
+            if self.expected.is_some() {
+                let refusal = refuse_server_edits(&failure.apply_edit_ledger);
+                if let Err(refusal) = refusal {
+                    failure.failure = refusal;
+                }
+            }
+            return Err(failure);
         };
         let result = response
             .as_object_mut()
@@ -527,15 +556,12 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
             .as_object_mut()
             .and_then(|object| object.remove("synchronization"));
         if let Some(expected) = self.expected {
-            // An Owner over its limits closes a Document it has just opened, and omits it here.
-            let shown = shown_documents(synchronization.as_ref());
-            require_observed(
-                expected,
-                expected
-                    .keys()
-                    .map(|path| (path.as_path(), shown.get(path).map(String::as_str))),
-            )
-            .map_err(DispatchFailure::from)?;
+            refuse_server_edits(&apply_edit_ledger).map_err(DispatchFailure::from)?;
+            let shown = synchronization
+                .as_ref()
+                .map(synchronized_documents)
+                .unwrap_or_default();
+            require_shown(&result, expected, &shown).map_err(DispatchFailure::from)?;
         }
         Ok(DispatchResponse {
             result,
@@ -548,19 +574,23 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
     }
 }
 
-fn shown_documents(synchronization: Option<&Value>) -> ExpectedDigests {
-    synchronization
-        .and_then(|synchronization| synchronization["before"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|document| {
-            let uri = Url::parse(document["uri"].as_str()?).ok()?;
-            Some((
-                uri.to_file_path().ok()?,
-                document["digest"].as_str()?.to_owned(),
-            ))
-        })
-        .collect()
+/// The language ID of a routed file. A guarded call synchronises files that its caller listed, so
+/// its failure names the one without a route.
+fn document_language_id(
+    configuration: &LoadedConfiguration,
+    server: &str,
+    path: &Path,
+    explicit: Option<&str>,
+    expected: Option<&ExpectedDigests>,
+) -> Result<String, ContractFailure> {
+    crate::configuration::document_language_id(configuration, server, path, explicit).map_err(
+        |mut failure| {
+            if expected.is_some() {
+                failure.data["path"] = json!(path);
+            }
+            failure
+        },
+    )
 }
 
 struct MutationPreviewCreator<'a> {

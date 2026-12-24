@@ -91,7 +91,14 @@ fn call(workspace: &OsString, request: &OsString) -> Result<Value, Failure> {
         .collect::<Vec<_>>();
     match text("call") {
         "evidence" => {
-            let answer = backend.document_symbols(Path::new(text("file")))?;
+            let files = request["files"].as_array().unwrap();
+            for file in files {
+                backend.document_symbols(Path::new(file.as_str().unwrap()))?;
+            }
+            // Its evidence names every open file, not only its own.
+            let first = Path::new(files[0].as_str().unwrap());
+            let start = SourcePosition { line: 0, column: 0 };
+            let answer = backend.references(first, start, true, 100)?;
             Ok(evidence_json(&answer.evidence))
         }
         "preview_edit" => backend

@@ -7,10 +7,15 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::Url;
 
-use crate::contract::ContractFailure;
+use crate::{api::DocumentEvidence, contract::ContractFailure};
 
-use super::planner::{CanonicalOperation, CanonicalPlan, ManifestEntry, ResourceKind};
+use super::{
+    planner::{CanonicalOperation, CanonicalPlan, ManifestEntry, ResourceKind},
+    proposal_stale,
+    state::MutationStateStore,
+};
 
 /// A file state the caller has verified: an edit may touch only these.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,10 +45,13 @@ pub(super) struct PreviewGuard {
 }
 
 impl PreviewGuard {
-    /// Checks the plan against the request, and keeps the targets the plan touches.
+    /// Checks the plan against the request and the Documents its ranges come from, and keeps the
+    /// targets the plan touches.
     pub(super) fn for_plan(
         request: GuardRequest<'_>,
         plan: &CanonicalPlan,
+        edit: &Value,
+        documents: &[DocumentEvidence],
     ) -> Result<Self, ContractFailure> {
         verify_plan(plan, request.expected)?;
         let touched = plan
@@ -51,12 +59,14 @@ impl PreviewGuard {
             .iter()
             .map(|entry| &entry.path)
             .collect::<BTreeSet<_>>();
+        let targets = request
+            .expected
+            .iter()
+            .filter(|(path, _)| touched.contains(path));
+        require_shown(edit, targets.clone(), documents)?;
         Ok(Self {
             owner_generation: request.owner_generation.to_owned(),
-            expected_targets: request
-                .expected
-                .iter()
-                .filter(|(path, _)| touched.contains(path))
+            expected_targets: targets
                 .map(|(path, digest)| ExpectedTarget {
                     path: path.clone(),
                     digest: digest.clone(),
@@ -92,19 +102,24 @@ fn verify_plan(plan: &CanonicalPlan, expected: &ExpectedDigests) -> Result<(), C
         .iter()
         .map(|entry| (entry.path.as_path(), entry))
         .collect::<BTreeMap<_, _>>();
+    let mut text_operations = BTreeMap::<&Path, Vec<&str>>::new();
+    for operation in &plan.operations {
+        if let CanonicalOperation::Text {
+            path,
+            before_digest,
+            ..
+        } = operation
+        {
+            text_operations.entry(path).or_default().push(before_digest);
+        }
+    }
     // The planner puts every touched path into the before-manifest; a stored plan may be altered.
     let touched = plan
         .before_manifest
         .iter()
         .chain(&plan.intended_manifest)
         .map(|entry| entry.path.as_path())
-        .chain(plan.operations.iter().filter_map(|operation| {
-            if let CanonicalOperation::Text { path, .. } = operation {
-                Some(path.as_path())
-            } else {
-                None
-            }
-        }))
+        .chain(text_operations.keys().copied())
         .collect::<BTreeSet<_>>();
     let is_file =
         |entry: &&&ManifestEntry| entry.exists && entry.resource_kind == ResourceKind::File;
@@ -116,11 +131,14 @@ fn verify_plan(plan: &CanonicalPlan, expected: &ExpectedDigests) -> Result<(), C
             unexpected.push(path);
             continue;
         };
-        changed.extend(changed_target(
-            path,
-            digest,
-            entry.content_digest.as_deref(),
-        ));
+        // A second operation on one file starts from the output of the first, while the server
+        // computed the ranges of both on the bytes it was shown.
+        let operations = text_operations.get(path).into_iter().flatten().copied();
+        changed.extend(
+            std::iter::once(entry.content_digest.as_deref())
+                .chain(operations.map(Some))
+                .find_map(|actual| changed_target(path, digest, actual)),
+        );
     }
     let unsupported = plan
         .operations
@@ -151,6 +169,126 @@ pub(crate) fn require_observed<'a>(
         return Ok(());
     }
     Err(unexpected_target(&unexpected, &changed, &[]))
+}
+
+/// Refuses when the server computed an edit without having been shown a target in its expected
+/// state: the ranges are then of other bytes.
+pub(crate) fn require_shown<'a>(
+    edit: &Value,
+    targets: impl IntoIterator<Item = (&'a PathBuf, &'a String)>,
+    documents: &[DocumentEvidence],
+) -> Result<(), ContractFailure> {
+    let mut shown = BTreeMap::<PathBuf, Vec<&str>>::new();
+    for document in documents {
+        let path = Url::parse(&document.uri)
+            .ok()
+            .and_then(|uri| uri.to_file_path().ok())
+            .and_then(|path| dunce::canonicalize(path).ok());
+        if let Some(path) = path {
+            shown.entry(path).or_default().push(&document.digest);
+        }
+    }
+    let reasons = targets
+        .into_iter()
+        .filter_map(|(path, expected)| {
+            let Some(digests) = shown.get(path) else {
+                return Some(json!({
+                    "code": "document_not_shown",
+                    "message": "The server was not shown this Document.",
+                    "path": path
+                }));
+            };
+            let other = digests.iter().find(|digest| *digest != expected)?;
+            Some(json!({
+                "code": "document_changed",
+                "message": "The server was shown this Document in another state.",
+                "path": path,
+                "expectedDigest": expected,
+                "actualDigest": other
+            }))
+        })
+        .collect::<Vec<_>>();
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(proposal_stale(
+        edit,
+        "The edit was not computed from the file states the caller verified.",
+        reasons,
+    ))
+}
+
+/// Refuses when the server proposed edits of its own during a guarded request, and discards their
+/// Previews: nobody verified the files they touch.
+pub(crate) fn refuse_server_edits(ledger: &[Value]) -> Result<(), ContractFailure> {
+    if ledger.is_empty() {
+        return Ok(());
+    }
+    let store = MutationStateStore::open();
+    let mut paths = BTreeSet::new();
+    let mut undiscarded = Vec::new();
+    for id in ledger
+        .iter()
+        .filter_map(|entry| entry["previewId"].as_str())
+    {
+        let discarded = store
+            .as_ref()
+            .ok()
+            .and_then(|store| store.discard_preview(id).ok());
+        match discarded {
+            Some(stored) => paths.extend(
+                stored
+                    .preview
+                    .plan
+                    .before_manifest
+                    .into_iter()
+                    .map(|entry| entry.path),
+            ),
+            None => undiscarded.push(id),
+        }
+    }
+    Err(ContractFailure {
+        exit_code: 6,
+        category: "mutation",
+        code: "server_edit_unguarded",
+        message: "The server proposed edits of its own during the request.".to_owned(),
+        stage: "validate_mutation",
+        delivery: "not_applicable",
+        retry: "never",
+        data: json!({
+            "edits": ledger.len(),
+            "paths": paths,
+            "undiscardedPreviewIds": undiscarded
+        }),
+    })
+}
+
+/// Refuses expected files that the server could not hold open together: an evicted one would not
+/// have been shown to it.
+pub(crate) fn require_open_limit(
+    resource: &str,
+    setting: &str,
+    limit: u64,
+    observed: u64,
+) -> Result<(), ContractFailure> {
+    if observed <= limit {
+        return Ok(());
+    }
+    Err(ContractFailure {
+        exit_code: 6,
+        category: "mutation",
+        code: "resource_limit_exceeded",
+        message: "The server may not hold all expected files open at once.".to_owned(),
+        stage: "validate_mutation",
+        delivery: "not_applicable",
+        retry: "after_change",
+        data: json!({
+            "resource": resource,
+            "setting": setting,
+            "limit": limit,
+            "observed": observed
+        }),
+    })
 }
 
 pub(crate) fn missing_targets(missing: &[&ExpectedTarget]) -> ContractFailure {

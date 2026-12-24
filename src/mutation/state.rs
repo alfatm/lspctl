@@ -320,7 +320,10 @@ impl MutationStateStore {
         self.write_preview(preview)
     }
 
-    pub(crate) fn discard_preview(&self, preview_id: &str) -> Result<(), ContractFailure> {
+    pub(crate) fn discard_preview(
+        &self,
+        preview_id: &str,
+    ) -> Result<StoredPreview, ContractFailure> {
         let preview = self.read_preview(preview_id)?;
         if preview.preview.reserved {
             let lock = self.open_application_lock(&preview.preview.workspace_uri)?;
@@ -356,7 +359,8 @@ impl MutationStateStore {
                 "The Preview cannot be discarded.",
                 error.raw_os_error(),
             )
-        })
+        })?;
+        Ok(preview)
     }
 
     pub(crate) fn retire_preview_after_recovery(

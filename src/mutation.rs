@@ -6,7 +6,6 @@ mod planner;
 mod state;
 
 use std::{
-    collections::BTreeMap,
     env, fs,
     path::PathBuf,
     time::{Duration, Instant},
@@ -17,7 +16,7 @@ use similar::TextDiff;
 use url::Url;
 
 use crate::{
-    api::Evidence,
+    api::{DocumentEvidence, Evidence},
     canonical_value::digest_canonical_value,
     cli::ParsedInvocation,
     configuration::{
@@ -34,7 +33,10 @@ use application::{
     reconcile_recovery_status, recover_accept_current, recover_rollback,
 };
 pub use guard::ExpectedTarget;
-pub(crate) use guard::{ExpectedDigests, GuardRequest, missing_targets, require_observed};
+pub(crate) use guard::{
+    ExpectedDigests, GuardRequest, missing_targets, refuse_server_edits, require_observed,
+    require_open_limit, require_shown,
+};
 use guard::{PreviewGuard, preview_unguarded};
 use planner::{
     CanonicalOperation, DocumentVersionPrecondition, PlannedWorkspaceEdit, WorkspaceEditPlanner,
@@ -102,8 +104,9 @@ fn preview_create(invocation: &ParsedInvocation) -> Result<Value, ContractFailur
         return Err(proposal_stale(
             &edit,
             "The supplied Session Identity does not match the effective authorized server.",
-            "server_declaration",
-            "The effective Session Identity changed.",
+            vec![
+                json!({"code": "server_declaration", "message": "The effective Session Identity changed."}),
+            ],
         ));
     }
 
@@ -114,7 +117,7 @@ fn preview_create(invocation: &ParsedInvocation) -> Result<Value, ContractFailur
         source,
         edit,
         command,
-        &BTreeMap::new(),
+        &[],
         None,
     )?;
     if preview.is_null() {
@@ -152,8 +155,9 @@ pub(crate) fn create_guarded_preview(
         return Err(proposal_stale(
             edit,
             "The evidence does not belong to the selected Workspace and server.",
-            "server_declaration",
-            "The evidence names another Workspace or server.",
+            vec![
+                json!({"code": "server_declaration", "message": "The evidence names another Workspace or server."}),
+            ],
         ));
     }
     let selected = select_named_server(&configuration, &evidence.server, invocation)?;
@@ -162,8 +166,9 @@ pub(crate) fn create_guarded_preview(
         return Err(proposal_stale(
             edit,
             "The Session Identity of the evidence does not match the effective authorized server.",
-            "server_declaration",
-            "The effective Session Identity changed.",
+            vec![
+                json!({"code": "server_declaration", "message": "The effective Session Identity changed."}),
+            ],
         ));
     }
     let live_generation = crate::session::live_owner_generation(&authorized.session_identity)?;
@@ -171,23 +176,9 @@ pub(crate) fn create_guarded_preview(
         return Err(proposal_stale(
             edit,
             "The Owner that produced the evidence is not alive.",
-            "owner_generation",
-            "The Owner generation changed.",
+            vec![json!({"code": "owner_generation", "message": "The Owner generation changed."})],
         ));
     }
-    let document_version_preconditions = evidence
-        .documents
-        .iter()
-        .map(|document| {
-            (
-                document.uri.clone(),
-                DocumentVersionPrecondition {
-                    version: document.version,
-                    digest: document.digest.clone(),
-                },
-            )
-        })
-        .collect();
     persist_preview(
         &configuration,
         &authorized,
@@ -195,7 +186,7 @@ pub(crate) fn create_guarded_preview(
         json!({"kind": "workspace_edit"}),
         edit.clone(),
         None,
-        &document_version_preconditions,
+        &evidence.documents,
         Some(GuardRequest {
             owner_generation: &evidence.owner_generation,
             expected,
@@ -203,12 +194,7 @@ pub(crate) fn create_guarded_preview(
     )
 }
 
-fn proposal_stale(
-    edit: &Value,
-    message: &str,
-    reason_code: &str,
-    reason_message: &str,
-) -> ContractFailure {
+fn proposal_stale(edit: &Value, message: &str, reasons: Vec<Value>) -> ContractFailure {
     ContractFailure {
         exit_code: 6,
         category: "mutation",
@@ -219,7 +205,7 @@ fn proposal_stale(
         retry: "after_change",
         data: json!({
             "proposal": edit,
-            "reasons": [{"code": reason_code, "message": reason_message}],
+            "reasons": reasons,
             "preconditions": []
         }),
     }
@@ -304,8 +290,7 @@ pub(crate) fn create_query_preview(
     proposal: PreviewProposal,
     guard: Option<GuardRequest<'_>>,
 ) -> Result<Value, ContractFailure> {
-    let document_version_preconditions =
-        synchronized_document_version_preconditions(&proposal.context);
+    let documents = synchronized_documents(&proposal.context["synchronization"]);
     let source = json!({
         "kind": "lsp_request",
         "command": proposal.command.name(),
@@ -322,27 +307,23 @@ pub(crate) fn create_query_preview(
         source,
         proposal.edit,
         proposal.command_payload,
-        &document_version_preconditions,
+        &documents,
         guard,
     )
 }
 
-fn synchronized_document_version_preconditions(
-    context: &Value,
-) -> BTreeMap<String, DocumentVersionPrecondition> {
-    context
-        .pointer("/synchronization/before")
-        .and_then(Value::as_array)
+/// The Documents an Owner reports as shown to the server before the request.
+pub(crate) fn synchronized_documents(synchronization: &Value) -> Vec<DocumentEvidence> {
+    synchronization["before"]
+        .as_array()
         .into_iter()
         .flatten()
         .filter_map(|document| {
-            Some((
-                document.get("uri")?.as_str()?.to_owned(),
-                DocumentVersionPrecondition {
-                    version: document.get("version")?.as_i64()?,
-                    digest: document.get("digest")?.as_str()?.to_owned(),
-                },
-            ))
+            Some(DocumentEvidence {
+                uri: document["uri"].as_str()?.to_owned(),
+                digest: document["digest"].as_str()?.to_owned(),
+                version: document["version"].as_i64()?,
+            })
         })
         .collect()
 }
@@ -577,9 +558,21 @@ fn persist_preview(
     mut source: Value,
     edit: Value,
     command: Option<Value>,
-    document_version_preconditions: &BTreeMap<String, DocumentVersionPrecondition>,
+    documents: &[DocumentEvidence],
     guard: Option<GuardRequest<'_>>,
 ) -> Result<Value, ContractFailure> {
+    let document_version_preconditions = documents
+        .iter()
+        .map(|document| {
+            (
+                document.uri.clone(),
+                DocumentVersionPrecondition {
+                    version: document.version,
+                    digest: document.digest.clone(),
+                },
+            )
+        })
+        .collect();
     let planner = WorkspaceEditPlanner::open(
         &configuration.workspace,
         position_encoding,
@@ -588,10 +581,10 @@ fn persist_preview(
     )
     .map_err(|problem| unsupported_filesystem(&configuration.workspace_uri, &[problem]))?;
     let planned = planner
-        .plan_workspace_edit_with_document_preconditions(&edit, document_version_preconditions)
+        .plan_workspace_edit_with_document_preconditions(&edit, &document_version_preconditions)
         .map_err(|problems| invalid_workspace_edit(&edit, problems))?;
     if let Some(request) = guard {
-        let guard = PreviewGuard::for_plan(request, &planned.plan)?;
+        let guard = PreviewGuard::for_plan(request, &planned.plan, &edit, documents)?;
         source["guard"] = json!(guard);
     }
     if planned.plan.operations.is_empty() {

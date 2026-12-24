@@ -390,14 +390,57 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     let also = workspace_uri.as_ref().unwrap().join(&also).unwrap();
                     changes[also.as_str()] = edits;
                 }
-                if result(
-                    &mut output,
-                    &message,
-                    json!({"changes": changes}),
-                    scenario,
-                )
-                .is_err()
-                {
+                let edit = json!({"changes": changes});
+                let ending = env::args().find_map(|argument| {
+                    argument
+                        .strip_prefix("--rename-callback=")
+                        .map(str::to_owned)
+                });
+                if ending.is_some() {
+                    let callback_id = json!("fixture-rename-edit");
+                    let callback = json!({
+                        "jsonrpc": "2.0",
+                        "id": callback_id,
+                        "method": "workspace/applyEdit",
+                        "params": {"edit": edit}
+                    });
+                    if write_frame(&mut output, &callback, scenario).is_err() {
+                        return ExitCode::from(1);
+                    }
+                    let answer =
+                        read_callback_result(&mut input, &mut open_documents, &callback_id)
+                            .unwrap_or(Value::Null);
+                    let previews = env::args().find_map(|argument| {
+                        argument
+                            .strip_prefix("--corrupt-callback-preview=")
+                            .map(str::to_owned)
+                    });
+                    if let (Some(previews), Some(id)) = (previews, answer["previewId"].as_str()) {
+                        let record = workspace_uri
+                            .as_ref()
+                            .unwrap()
+                            .join(&format!("{previews}/{id}.json"))
+                            .unwrap();
+                        std::fs::write(record.to_file_path().unwrap(), "corrupt").unwrap();
+                    }
+                }
+                let sent = match ending.as_deref() {
+                    Some("error") => write_frame(
+                        &mut output,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "error": {"code": -32603, "message": "fixture failure"}
+                        }),
+                        scenario,
+                    )
+                    .is_ok(),
+                    Some("null") => {
+                        result(&mut output, &message, Value::Null, scenario).is_ok()
+                    }
+                    _ => result(&mut output, &message, edit, scenario).is_ok(),
+                };
+                if !sent {
                     return ExitCode::from(1);
                 }
             }
