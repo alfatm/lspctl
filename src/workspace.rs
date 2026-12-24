@@ -25,7 +25,7 @@ pub(crate) struct Workspace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PositionEncoding {
+pub enum PositionEncoding {
     Utf8,
     Utf16,
 }

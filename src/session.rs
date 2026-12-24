@@ -14,6 +14,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -963,6 +964,9 @@ async fn exchange_owner_request_with_queue_deadline(
     Ok(response)
 }
 
+/// Whether this executable answers the hidden `__owner` argument.
+pub(crate) static OWNER_ENTRYPOINT_REGISTERED: AtomicBool = AtomicBool::new(false);
+
 fn spawn_detached_owner(
     authorized: &AuthorizedServer,
     workspace: &Path,
@@ -970,6 +974,20 @@ fn spawn_detached_owner(
     owner_lock_path: &Path,
     launch_path: &Path,
 ) -> Result<(), ContractFailure> {
+    // `current_exe()` of a program that does not answer `__owner` would run that program again.
+    if !OWNER_ENTRYPOINT_REGISTERED.load(Ordering::Relaxed) {
+        return Err(ContractFailure {
+            exit_code: 8,
+            category: "internal",
+            code: "owner_entrypoint_missing",
+            message: "The embedding program does not call lspctl::owner_entrypoint first in main."
+                .to_owned(),
+            stage: "start_server",
+            delivery: "not_sent",
+            retry: "never",
+            data: json!({"server": authorized.server.name}),
+        });
+    }
     let executable = std::env::current_exe().map_err(|error| {
         owner_unavailable(
             &authorized.session_identity,

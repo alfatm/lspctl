@@ -1,0 +1,457 @@
+#![allow(clippy::result_large_err)]
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fmt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+pub use crate::workspace::PositionEncoding;
+use crate::{
+    cli::{ParsedInvocation, is_prefixed_hex},
+    contract::{ContractFailure, INPUT_ERROR_EXIT_CODE, INTERNAL_ERROR_EXIT_CODE},
+    mutation::dispatch_mutation_command,
+    query::QueryExecutionFailure,
+    session::{dispatch_owner_query_command, dispatch_session_command},
+    workspace::workspace_from_path,
+};
+
+/// A classified failure, with the same fields as the `error` object of the command line.
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub exit_code: u8,
+    pub category: String,
+    pub code: String,
+    pub message: String,
+    pub stage: String,
+    pub delivery: String,
+    pub retry: String,
+    pub data: Value,
+    pub server_error: Option<Value>,
+    pub partial_result: Option<Value>,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl From<ContractFailure> for Failure {
+    fn from(failure: ContractFailure) -> Self {
+        Self {
+            exit_code: failure.exit_code,
+            category: failure.category.to_owned(),
+            code: failure.code.to_owned(),
+            message: failure.message,
+            stage: failure.stage.to_owned(),
+            delivery: failure.delivery.to_owned(),
+            retry: failure.retry.to_owned(),
+            data: failure.data,
+            server_error: None,
+            partial_result: None,
+        }
+    }
+}
+
+impl From<QueryExecutionFailure> for Failure {
+    fn from(failure: QueryExecutionFailure) -> Self {
+        Self {
+            server_error: failure.server_error,
+            partial_result: failure.partial_result,
+            ..failure.failure.into()
+        }
+    }
+}
+
+/// Zero-based line and Unicode-scalar column, as the lspctl command line takes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePosition {
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentEvidence {
+    pub uri: String,
+    pub digest: String,
+    pub version: i64,
+}
+
+/// Which live session answered, and which file bytes it had been shown.
+#[derive(Debug, Clone)]
+pub struct Evidence {
+    pub workspace_uri: String,
+    pub server: String,
+    pub session_identity: String,
+    pub owner_generation: String,
+    /// The encoding of every position inside the result.
+    pub position_encoding: PositionEncoding,
+    pub documents: Vec<DocumentEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Page {
+    pub offset: usize,
+    pub returned: usize,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagnosticState {
+    pub source: String,
+    pub fresh: bool,
+    pub complete: bool,
+    pub workspace_complete: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    /// The LSP-shaped result, as in the command line's `result`.
+    pub result: Value,
+    pub evidence: Evidence,
+    pub page: Option<Page>,
+    pub diagnostics: Option<DiagnosticState>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildInfo {
+    pub version: &'static str,
+    pub commit: &'static str,
+    pub owner_protocol_version: u32,
+    pub capability_profile_version: u32,
+}
+
+/// The build facts `lspctl version` reports.
+pub fn build_info() -> BuildInfo {
+    BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        commit: env!("LSPCTL_BUILD_COMMIT"),
+        owner_protocol_version: 1,
+        capability_profile_version: 1,
+    }
+}
+
+/// One Workspace and server selection. Calls block, and panic inside an async runtime.
+#[derive(Debug, Clone)]
+pub struct Backend {
+    workspace: PathBuf,
+    workspace_uri: String,
+    server: Option<String>,
+    deadline: Option<String>,
+}
+
+impl Backend {
+    /// `deadline` bounds the wait before dispatch, like `--deadline`.
+    pub fn open(
+        workspace: &Path,
+        server: Option<&str>,
+        deadline: Option<Duration>,
+    ) -> Result<Self, Failure> {
+        let deadline = deadline.map(deadline_option).transpose()?;
+        let workspace = workspace_from_path(workspace, true)?;
+        Ok(Self {
+            workspace: workspace.root,
+            workspace_uri: workspace.uri,
+            server: server.map(str::to_owned),
+            deadline,
+        })
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn workspace_uri(&self) -> &str {
+        &self.workspace_uri
+    }
+
+    pub fn capabilities(&self) -> Result<QueryResult, Failure> {
+        self.query("capabilities", vec![])
+    }
+
+    pub fn document_symbols(&self, file: &Path) -> Result<QueryResult, Failure> {
+        self.query("document-symbols", vec![self.file_option(file)])
+    }
+
+    pub fn workspace_symbols(&self, query: &str, limit: usize) -> Result<QueryResult, Failure> {
+        self.query(
+            "workspace-symbols",
+            vec![("--query", query.into()), limit_option(limit)],
+        )
+    }
+
+    pub fn definition(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
+        self.query("definition", self.position_options(file, at))
+    }
+
+    pub fn hover(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
+        self.query("hover", self.position_options(file, at))
+    }
+
+    pub fn references(
+        &self,
+        file: &Path,
+        at: SourcePosition,
+        include_declaration: bool,
+        limit: usize,
+    ) -> Result<QueryResult, Failure> {
+        let mut options = self.position_options(file, at);
+        options.push((
+            "--include-declaration",
+            include_declaration.to_string().into(),
+        ));
+        options.push(limit_option(limit));
+        self.query("references", options)
+    }
+
+    pub fn document_diagnostics(&self, file: &Path) -> Result<QueryResult, Failure> {
+        self.query("document-diagnostics", vec![self.file_option(file)])
+    }
+
+    pub fn workspace_diagnostics(&self, limit: usize) -> Result<QueryResult, Failure> {
+        self.query("workspace-diagnostics", vec![limit_option(limit)])
+    }
+
+    pub fn published_diagnostics(&self, file: &Path, limit: usize) -> Result<QueryResult, Failure> {
+        self.query(
+            "published-diagnostics",
+            vec![self.file_option(file), limit_option(limit)],
+        )
+    }
+
+    /// Live Owners of this Workspace, and of the selected server when one was given.
+    pub fn sessions(&self) -> Result<Value, Failure> {
+        let invocation = self.invocation(&["session", "list"], vec![], None);
+        let envelope = dispatch_session_command(&invocation)?;
+        take_result(envelope)
+    }
+
+    pub fn preview_show(&self, id: &str) -> Result<Value, Failure> {
+        let envelope = self.mutation(&["preview", "show"], Some((id, &["prv_"])))?;
+        take_result(envelope)
+    }
+
+    pub fn preview_discard(&self, id: &str) -> Result<Value, Failure> {
+        let envelope = self.mutation(&["preview", "discard"], Some((id, &["prv_"])))?;
+        take_result(envelope)
+    }
+
+    /// Returns the whole envelope, because its `warnings` stand beside the `result`.
+    pub fn apply(&self, id: &str) -> Result<Value, Failure> {
+        self.mutation(&["apply"], Some((id, &["prv_"])))
+    }
+
+    pub fn receipt_show(&self, id: &str) -> Result<Value, Failure> {
+        let envelope = self.mutation(&["receipt", "show"], Some((id, &["prv_", "rcp_"])))?;
+        take_result(envelope)
+    }
+
+    pub fn recovery_status(&self) -> Result<Value, Failure> {
+        let envelope = self.mutation(&["recovery", "status"], None)?;
+        take_result(envelope)
+    }
+
+    fn file_option(&self, file: &Path) -> (&'static str, OsString) {
+        ("--file", self.workspace.join(file).into_os_string())
+    }
+
+    fn position_options(&self, file: &Path, at: SourcePosition) -> Vec<(&'static str, OsString)> {
+        vec![
+            self.file_option(file),
+            ("--line", at.line.to_string().into()),
+            ("--column", at.column.to_string().into()),
+        ]
+    }
+
+    fn query(
+        &self,
+        command: &str,
+        options: Vec<(&'static str, OsString)>,
+    ) -> Result<QueryResult, Failure> {
+        let invocation = self.invocation(&[command], options, None);
+        let envelope = dispatch_owner_query_command(&invocation)?;
+        query_result(envelope)
+    }
+
+    fn mutation(&self, command: &[&str], id: Option<(&str, &[&str])>) -> Result<Value, Failure> {
+        if let Some((id, prefixes)) = id
+            && !prefixes
+                .iter()
+                .any(|prefix| is_prefixed_hex(id, prefix, 32))
+        {
+            return Err(input_failure(&format!(
+                "The identifier must be {} followed by 32 lowercase hex digits.",
+                prefixes.join(" or ")
+            )));
+        }
+        let invocation = self.invocation(command, vec![], id.map(|(id, _)| id));
+        let envelope = dispatch_mutation_command(&invocation)?;
+        Ok(envelope)
+    }
+
+    fn invocation(
+        &self,
+        command: &[&str],
+        options: Vec<(&'static str, OsString)>,
+        positional: Option<&str>,
+    ) -> ParsedInvocation {
+        let selection = [
+            Some(("--workspace", self.workspace.clone().into_os_string())),
+            self.server
+                .as_ref()
+                .map(|server| ("--server", server.into())),
+            self.deadline
+                .as_ref()
+                .map(|deadline| ("--deadline", deadline.into())),
+        ];
+        ParsedInvocation {
+            command: command.iter().map(|part| (*part).to_owned()).collect(),
+            options: selection
+                .into_iter()
+                .flatten()
+                .chain(options)
+                .map(|(name, value)| (name.to_owned(), vec![value]))
+                .collect::<BTreeMap<_, _>>(),
+            positionals: positional.into_iter().map(OsString::from).collect(),
+        }
+    }
+}
+
+fn limit_option(limit: usize) -> (&'static str, OsString) {
+    ("--limit", limit.to_string().into())
+}
+
+fn deadline_option(deadline: Duration) -> Result<String, Failure> {
+    let milliseconds = deadline.as_millis();
+    if milliseconds == 0 || milliseconds > u128::from(u64::MAX) {
+        return Err(input_failure(
+            "The deadline must be at least one millisecond and fit 64 bits of milliseconds.",
+        ));
+    }
+    Ok(format!("{milliseconds}ms"))
+}
+
+fn query_result(envelope: Value) -> Result<QueryResult, Failure> {
+    let position_encoding = match string_at(&envelope, "/context/resultPositionEncoding")?.as_str()
+    {
+        "utf-8" => PositionEncoding::Utf8,
+        "utf-16" => PositionEncoding::Utf16,
+        _ => return Err(malformed("/context/resultPositionEncoding")),
+    };
+    let documents = field(
+        &envelope,
+        "/context/synchronization/before",
+        Value::as_array,
+    )?
+    .iter()
+    .map(|document| {
+        Ok(DocumentEvidence {
+            uri: string_at(document, "/uri")?,
+            digest: string_at(document, "/digest")?,
+            version: field(document, "/version", Value::as_i64)?,
+        })
+    })
+    .collect::<Result<Vec<_>, Failure>>()?;
+    let evidence = Evidence {
+        workspace_uri: string_at(&envelope, "/context/workspaceUri")?,
+        server: string_at(&envelope, "/context/server")?,
+        session_identity: string_at(&envelope, "/context/sessionIdentity")?,
+        owner_generation: string_at(&envelope, "/context/ownerGeneration")?,
+        position_encoding,
+        documents,
+    };
+    let page = envelope.get("page").map(page).transpose()?;
+    let diagnostics = envelope
+        .get("diagnostics")
+        .map(diagnostic_state)
+        .transpose()?;
+    Ok(QueryResult {
+        result: take_result(envelope)?,
+        evidence,
+        page,
+        diagnostics,
+    })
+}
+
+fn page(page: &Value) -> Result<Page, Failure> {
+    let size = |value: &Value| value.as_u64().and_then(|size| usize::try_from(size).ok());
+    Ok(Page {
+        offset: field(page, "/offset", size)?,
+        returned: field(page, "/returned", size)?,
+        complete: field(page, "/complete", Value::as_bool)?,
+    })
+}
+
+fn diagnostic_state(state: &Value) -> Result<DiagnosticState, Failure> {
+    Ok(DiagnosticState {
+        source: string_at(state, "/source")?,
+        fresh: field(state, "/fresh", Value::as_bool)?,
+        complete: field(state, "/complete", Value::as_bool)?,
+        workspace_complete: field(state, "/workspaceComplete", |value| {
+            if value.is_null() {
+                Some(None)
+            } else {
+                value.as_bool().map(Some)
+            }
+        })?,
+    })
+}
+
+fn take_result(mut envelope: Value) -> Result<Value, Failure> {
+    envelope
+        .get_mut("result")
+        .map(Value::take)
+        .ok_or_else(|| malformed("/result"))
+}
+
+fn string_at(value: &Value, pointer: &str) -> Result<String, Failure> {
+    field(value, pointer, Value::as_str).map(str::to_owned)
+}
+
+fn field<'a, T>(
+    value: &'a Value,
+    pointer: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<T, Failure> {
+    value
+        .pointer(pointer)
+        .and_then(read)
+        .ok_or_else(|| malformed(pointer))
+}
+
+fn malformed(pointer: &str) -> Failure {
+    ContractFailure {
+        exit_code: INTERNAL_ERROR_EXIT_CODE,
+        category: "internal",
+        code: "internal_error",
+        message: format!("The lspctl envelope has no valid {pointer} field."),
+        stage: "validate_result",
+        delivery: "uncertain",
+        retry: "never",
+        data: json!({"incidentId": "malformed_envelope", "field": pointer}),
+    }
+    .into()
+}
+
+fn input_failure(message: &str) -> Failure {
+    ContractFailure {
+        exit_code: INPUT_ERROR_EXIT_CODE,
+        category: "input",
+        code: "invalid_arguments",
+        message: message.to_owned(),
+        stage: "parse_cli",
+        delivery: "not_applicable",
+        retry: "never",
+        data: json!({"problems": [{"code": "invalid_value", "message": message}]}),
+    }
+    .into()
+}

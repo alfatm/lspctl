@@ -1,0 +1,146 @@
+#![cfg(all(feature = "fake-server", target_os = "linux"))]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Fixture {
+    root: TempDir,
+    workspace: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        let workspace = root.path().join("workspace");
+        for directory in ["workspace", "config/lspctl", "state", "home", "empty-path"] {
+            fs::create_dir_all(root.path().join(directory)).unwrap();
+        }
+        fs::write(workspace.join("main.rs"), "fn example() {}\n").unwrap();
+        fs::write(
+            root.path().join("config/lspctl/config.toml"),
+            format!(
+                "version = 1\nroutes = [{{ server = \"fake\", language_id = \"rust\", extensions = [\".rs\"] }}]\n[servers.fake]\nexecutable = {:?}\n",
+                env!("CARGO_BIN_EXE_lspctl-fake-server")
+            ),
+        )
+        .unwrap();
+        Self { root, workspace }
+    }
+
+    fn command(&self, executable: &Path) -> Command {
+        let mut command = Command::new(executable);
+        command
+            .current_dir(self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_STATE_HOME", self.root.path().join("state"))
+            .env("HOME", self.root.path().join("home"))
+            .env("PATH", self.root.path().join("empty-path"));
+        command
+    }
+
+    fn embedded(&self, arguments: &[&str]) -> Output {
+        let (file, flags) = arguments.split_last().unwrap();
+        self.command(&embedded_executable())
+            .args(flags)
+            .arg(&self.workspace)
+            .arg(file)
+            .output()
+            .unwrap()
+    }
+
+    fn endpoints(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.root.path().join("state/lspctl/owners/endpoints"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+}
+
+/// Runs on the red path too, so that a failed assertion leaves no Owner behind.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self
+            .command(Path::new(env!("CARGO_BIN_EXE_lspctl")))
+            .args(["session", "stop", "--force", "--workspace"])
+            .arg(&self.workspace)
+            .output();
+    }
+}
+
+fn embedded_executable() -> PathBuf {
+    let executable = Path::new(env!("CARGO_BIN_EXE_lspctl")).with_file_name("examples/embedded");
+    assert!(
+        executable.is_file(),
+        "`cargo test --test` builds no examples; run `cargo build --example embedded` first"
+    );
+    executable
+}
+
+fn success(output: Output) -> Value {
+    assert!(output.status.success(), "command failed: {output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn embedding_program_is_its_own_persistent_owner() {
+    let fixture = Fixture::new();
+
+    let first = success(fixture.embedded(&["main.rs"]));
+    let second = success(fixture.embedded(&["main.rs"]));
+
+    assert!(first["ownerGeneration"].is_string());
+    assert_eq!(first["ownerGeneration"], second["ownerGeneration"]);
+    let endpoints = fixture.endpoints();
+    let [endpoint] = endpoints.as_slice() else {
+        panic!("expected one Owner endpoint, found {endpoints:?}");
+    };
+    let endpoint: Value = serde_json::from_slice(&fs::read(endpoint).unwrap()).unwrap();
+    let owner = fs::read_link(format!("/proc/{}/exe", endpoint["ownerPid"])).unwrap();
+    assert_eq!(owner, embedded_executable().canonicalize().unwrap());
+}
+
+#[test]
+fn unregistered_program_starts_no_owner() {
+    let fixture = Fixture::new();
+
+    let output = fixture.embedded(&["--unregistered", "main.rs"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failure, json!({"code": "owner_entrypoint_missing"}));
+    assert_eq!(fixture.endpoints(), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn relative_file_resolves_against_the_workspace() {
+    let fixture = Fixture::new();
+    // The process runs in the fixture root, where the same name holds other bytes.
+    fs::write(fixture.root.path().join("main.rs"), "fn decoy() {}\n").unwrap();
+
+    let relative = success(fixture.embedded(&["main.rs"]));
+    let absolute = fixture.workspace.join("main.rs");
+    let absolute = success(fixture.embedded(&[absolute.to_str().unwrap()]));
+
+    assert!(relative["digest"].is_string());
+    assert_eq!(relative["digest"], absolute["digest"]);
+}
+
+#[test]
+fn build_info_agrees_with_the_version_command() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lspctl"))
+        .arg("version")
+        .output()
+        .unwrap();
+    let version = success(output);
+
+    let build = serde_json::to_value(lspctl::build_info()).unwrap();
+    for (name, value) in build.as_object().unwrap() {
+        assert_eq!(&version["result"][name], value, "{name}");
+    }
+}

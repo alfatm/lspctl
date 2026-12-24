@@ -80,7 +80,7 @@ impl ParsedInvocation {
 }
 
 /// Parses one CLI invocation and emits exactly one JSON envelope.
-pub(crate) fn run_cli(arguments: Vec<OsString>) -> ExitCode {
+pub fn run_cli(arguments: Vec<OsString>) -> ExitCode {
     let arguments = normalize_help_and_version_aliases(arguments);
     let fallback_command = command_path_from_arguments(&arguments);
     let matches = match build_cli_command().try_get_matches_from(arguments) {
@@ -380,17 +380,19 @@ fn positional_value_parser(kind: &str) -> ValueParser {
     }
 }
 
+pub(crate) fn is_prefixed_hex(value: &str, prefix: &str, digits: usize) -> bool {
+    value.strip_prefix(prefix).is_some_and(|hex| {
+        hex.len() == digits
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 fn prefixed_hex_parser(prefix: &'static str, digits: usize) -> ValueParser {
     ValueParser::new(move |value: &str| {
-        value
-            .strip_prefix(prefix)
-            .filter(|hex| {
-                hex.len() == digits
-                    && hex
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
-            .map(|_| value.to_owned())
+        is_prefixed_hex(value, prefix, digits)
+            .then(|| value.to_owned())
             .ok_or_else(|| {
                 format!("value must be {prefix} followed by {digits} lowercase hex digits")
             })
@@ -401,14 +403,8 @@ fn one_of_prefixed_hex_parser(prefixes: &'static [&'static str]) -> ValueParser 
     ValueParser::new(move |value: &str| {
         prefixes
             .iter()
-            .find_map(|prefix| value.strip_prefix(prefix))
-            .filter(|hex| {
-                hex.len() == 32
-                    && hex
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
-            .map(|_| value.to_owned())
+            .any(|prefix| is_prefixed_hex(value, prefix, 32))
+            .then(|| value.to_owned())
             .ok_or_else(|| "value is not a recognized lspctl state identifier".to_owned())
     })
 }
