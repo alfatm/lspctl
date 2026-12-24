@@ -786,7 +786,7 @@ impl<'a> WorkspaceEditPlanner<'a> {
         let repeated = operations.iter().any(|operation| {
             matches!(operation, CanonicalOperation::Text { path: earlier, .. } if *earlier == path)
         });
-        if after_digest == before_digest && !repeated {
+        if after_digest == before_digest && (!repeated || canonical_edits.is_empty()) {
             return;
         }
         state.text = Some(result);
