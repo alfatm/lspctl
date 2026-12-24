@@ -530,7 +530,7 @@ pub(crate) fn effective_child_environment(
 
 fn is_transient_inherited_environment_key(key: &OsStr) -> bool {
     let key = key.to_string_lossy();
-    // AI_AGENT, CLAUDECODE, the systemd keys and the prefixes name the calling agent, not the
+    // The agent names, the terminal, the systemd keys and the prefixes describe the caller, not the
     // toolchain.
     [
         "_",
@@ -540,8 +540,14 @@ fn is_transient_inherited_environment_key(key: &OsStr) -> bool {
         "PS2",
         "PS4",
         "SHLVL",
+        "AGENT",
         "AI_AGENT",
         "CLAUDECODE",
+        "OPENCODE",
+        "TERM",
+        "COLORTERM",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
         "INVOCATION_ID",
         "JOURNAL_STREAM",
         "SYSTEMD_EXEC_PID",

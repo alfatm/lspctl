@@ -35,7 +35,7 @@ Owner that is already running.
 | Open files changed on disk | refreshed before every query that depends on other files; one that cannot be read is listed in `Evidence.refresh_failures` and does not fail the query |
 | More files than `synchronization.max_open_documents` | the one whose last query is the oldest is closed first; the refresh above does not count as a query |
 | Owner of another build | refused with `owner_build_incompatible` and left running, because another client may be using it; after `lspctl session stop` the next query starts one of its own build. Two frontends share an Owner only when both are built from one lspctl commit |
-| Agent sessions | share one Owner: variables that name the calling agent are not passed to the server. One that the server needs is declared in its `environment` table |
+| Agent sessions | share one Owner: variables that name the calling agent or its terminal are not passed to the server. One that the server needs is declared in its `environment` table |
 | Many clients at once | wait their turn; a caller needs no reconnect loop. Each Workspace has one Owner for a server, also when many clients start it together |
 | Server message over `protocol.max_message_bytes` | fails the running query with `inbound_message_too_large` and leaves the Owner alive. The message is skipped unread, so one that was no answer fails the query too |
 

@@ -423,6 +423,8 @@ fn owner_reuses_session_across_transient_agent_environment_changes() {
             ("__MISE_SESSION", "first-shell-session"),
             ("CLAUDE_CODE_SESSION_ID", "first-session"),
             ("T3CODE_THREAD_ID", "first-thread"),
+            ("CLAUDECODE", "1"),
+            ("TERM", "xterm-256color"),
         ],
     );
     let second = fixture.command_with_environment(
@@ -435,6 +437,10 @@ fn owner_reuses_session_across_transient_agent_environment_changes() {
             ("__MISE_SESSION", "second-shell-session"),
             ("CLAUDE_CODE_SESSION_ID", "second-session"),
             ("T3CODE_THREAD_ID", "second-thread"),
+            ("AGENT", "1"),
+            ("OPENCODE", "1"),
+            ("TERM", "dumb"),
+            ("COLORTERM", "truecolor"),
         ],
     );
 
