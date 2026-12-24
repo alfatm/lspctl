@@ -781,7 +781,12 @@ impl<'a> WorkspaceEditPlanner<'a> {
         result.extend_from_slice(&bytes[cursor..]);
         let before_digest = state.manifest.content_digest.clone().unwrap();
         let after_digest = digest_raw_bytes(&result);
-        if after_digest == before_digest {
+        // A repeated operation on one file stays in the plan even without effect: its ranges may be of
+        // the first one's input, and dropping it would hide that from the guard.
+        let repeated = operations.iter().any(|operation| {
+            matches!(operation, CanonicalOperation::Text { path: earlier, .. } if *earlier == path)
+        });
+        if after_digest == before_digest && !repeated {
             return;
         }
         state.text = Some(result);

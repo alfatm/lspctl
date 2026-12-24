@@ -381,29 +381,33 @@ fn preview_edit_refuses_evidence_of_another_workspace_or_server() {
 fn preview_edit_refuses_a_second_operation_on_changed_bytes() {
     let fixture = Fixture::new(&[]);
     let uri = fixture.uri("main.rs");
-    let mut edits = fixture.edit(&["main.rs"])["changes"][&uri].clone();
-    // Longer than what it replaces: the planner drops an operation that changes nothing.
-    edits[0]["newText"] = json!("barn");
     let respelled = uri.replace("main.rs", "%6Dain.rs");
-    let document_change = json!({"textDocument": {"uri": uri, "version": null}, "edits": edits});
+    let expected = json!([fixture.target("main.rs")]);
 
-    for edit in [
-        json!({"changes": {(uri.as_str()): edits, (respelled): edits}}),
-        json!({"documentChanges": [document_change, document_change]}),
-    ] {
-        let expected = json!([fixture.target("main.rs")]);
-        let data = fixture.refused(
-            fixture.preview_request(edit, expected.clone()),
-            "unexpected_target",
-        );
-        assert_eq!(
-            data["changed"],
-            json!([{
-                "path": fixture.workspace.join("main.rs"),
-                "expectedDigest": expected[0]["digest"],
-                "actualDigest": digest(b"fn barn() {}\n")
-            }])
-        );
+    // On the output of the first operation, the second changes nothing with "bar" and something
+    // with "barn".
+    for new_text in ["bar", "barn"] {
+        let mut edits = fixture.edit(&["main.rs"])["changes"][&uri].clone();
+        edits[0]["newText"] = json!(new_text);
+        let document_change =
+            json!({"textDocument": {"uri": uri, "version": null}, "edits": edits});
+        for edit in [
+            json!({"changes": {(uri.as_str()): edits, (respelled.as_str()): edits}}),
+            json!({"documentChanges": [document_change, document_change]}),
+        ] {
+            let data = fixture.refused(
+                fixture.preview_request(edit, expected.clone()),
+                "unexpected_target",
+            );
+            assert_eq!(
+                data["changed"],
+                json!([{
+                    "path": fixture.workspace.join("main.rs"),
+                    "expectedDigest": expected[0]["digest"],
+                    "actualDigest": digest(format!("fn {new_text}() {{}}\n").as_bytes())
+                }])
+            );
+        }
     }
 }
 
