@@ -1938,7 +1938,7 @@ impl LspRuntime {
         let mut changed = Vec::new();
         let mut failures = Vec::new();
         for document in documents {
-            let outcome = match self.documents.refresh(
+            let outcome = match self.documents.refresh_unqueried(
                 &document.path,
                 &document.language_id,
                 self.negotiated.text_synchronization,

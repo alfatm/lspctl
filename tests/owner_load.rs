@@ -466,3 +466,36 @@ fn oversized_server_messages_fail_one_query_and_keep_the_owner() {
         }
     });
 }
+
+#[test]
+fn least_recently_queried_document_is_evicted() {
+    let fixture = Fixture::with_configuration("[synchronization]\nmax_open_documents = 2\n");
+    let workspace = fixture.workspace();
+    let [oldest, newer, newest] = ["z.rs", "a.rs", "m.rs"].map(|name| {
+        let file = workspace.join(name);
+        fs::write(&file, text_of("evicted")).unwrap();
+        file
+    });
+    let query = |command: &str, options: &[&str]| {
+        let selection = [
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--server",
+            "fake",
+        ];
+        let arguments = [&[command], &selection[..], options].concat();
+        success(fixture.command(&arguments).spawn().unwrap())
+    };
+    let symbols = |file: &Path| query("document-symbols", &["--file", file.to_str().unwrap()]);
+
+    symbols(&oldest);
+    symbols(&newer);
+    // Refreshes both, in the order of their names, and asks about neither.
+    query("workspace-symbols", &["--query", "any"]);
+    symbols(&newest);
+
+    let client = fixture.raw(&workspace, "test/open-documents", &json!({}));
+    let open = success({ client }.spawn().unwrap());
+    let uris = [&newer, &newest].map(|file| url::Url::from_file_path(file).unwrap());
+    assert_eq!(open["result"]["uris"], json!(uris.map(String::from)));
+}
