@@ -425,6 +425,7 @@ fn owner_reuses_session_across_transient_agent_environment_changes() {
             ("T3CODE_THREAD_ID", "first-thread"),
             ("CLAUDECODE", "1"),
             ("TERM", "xterm-256color"),
+            ("COLUMNS", "80"),
         ],
     );
     let second = fixture.command_with_environment(
@@ -441,6 +442,7 @@ fn owner_reuses_session_across_transient_agent_environment_changes() {
             ("OPENCODE", "1"),
             ("TERM", "dumb"),
             ("COLORTERM", "truecolor"),
+            ("TMUX_PANE", "%1"),
         ],
     );
 
