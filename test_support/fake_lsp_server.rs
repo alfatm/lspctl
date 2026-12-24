@@ -571,6 +571,33 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
+            Some("test/progress-burst") => {
+                // One write, so that `end` reaches the Owner before it has answered `create`.
+                let token = "fixture-burst";
+                let progress = |value: Value| json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": token, "value": value}});
+                let burst = [
+                    json!({"jsonrpc": "2.0", "id": token, "method": "window/workDoneProgress/create", "params": {"token": token}}),
+                    progress(json!({"kind": "begin", "title": "Indexing"})),
+                    progress(json!({"kind": "end"})),
+                ];
+                let mut frames = Vec::new();
+                for message in &burst {
+                    match encode_frame(message) {
+                        Ok(frame) => frames.extend(frame),
+                        Err(()) => return ExitCode::from(1),
+                    }
+                }
+                if write_raw_stdout(&mut output, &frames).is_err() {
+                    return ExitCode::from(1);
+                }
+                let created =
+                    read_callback_result(&mut input, &mut open_documents, &json!(token));
+                if created.is_none()
+                    || result(&mut output, &message, json!({"fixture": true}), scenario).is_err()
+                {
+                    return ExitCode::from(1);
+                }
+            }
             Some("test/cancel-server-request") => {
                 let callback_id = json!("fixture-cancellable-0");
                 let mut frames = match encode_frame(&json!({

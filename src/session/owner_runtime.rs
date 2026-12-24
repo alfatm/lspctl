@@ -1258,6 +1258,14 @@ impl LspRuntime {
         active: &mut BTreeMap<i64, ActiveQuery>,
         deadline: TokioInstant,
     ) -> Result<(), String> {
+        // Answered in reading order: `$/progress` is not queued, and one that overtook the creation of
+        // its token would leave the token running for ever.
+        if message["method"] == "window/workDoneProgress/create" {
+            let response = self.create_work_done_progress(&message);
+            return self
+                .write_server_response(&response, active, deadline)
+                .await;
+        }
         match self.server_requests.enqueue(message)? {
             ServerRequestEnqueue::Queued => Ok(()),
             ServerRequestEnqueue::ImmediateResponse(response) => {
@@ -2078,23 +2086,6 @@ impl LspRuntime {
     async fn route_server_request(&mut self, message: Value) -> Value {
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let method = message["method"].as_str().unwrap_or_default();
-        if method == "window/workDoneProgress/create" {
-            let token = message.pointer("/params/token").cloned();
-            let key = token.as_ref().map(token_key);
-            let invalid = key
-                .as_ref()
-                .is_none_or(|key| self.progress.contains_key(key))
-                || self.progress.len() >= 256;
-            return if invalid {
-                json_rpc_error(id, -32602, "Invalid work-done progress token", None)
-            } else {
-                self.progress.insert(
-                    key.unwrap(),
-                    json!({"token": token.unwrap(), "kind": "work_done"}),
-                );
-                json!({"jsonrpc": "2.0", "id": id, "result": null})
-            };
-        }
         if method == "workspace/diagnostic/refresh" {
             self.diagnostics.invalidate_pull_result_ids();
         }
@@ -2172,6 +2163,20 @@ impl LspRuntime {
             "telemetry/event" | "$/cancelRequest" => {}
             _ => {}
         }
+    }
+
+    fn create_work_done_progress(&mut self, message: &Value) -> Value {
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let token = message.pointer("/params/token");
+        let new = token
+            .map(|token| (token_key(token), token))
+            .filter(|(key, _)| !self.progress.contains_key(key) && self.progress.len() < 256);
+        let Some((key, token)) = new else {
+            return json_rpc_error(id, -32602, "Invalid work-done progress token", None);
+        };
+        self.progress
+            .insert(key, json!({"token": token, "kind": "work_done"}));
+        json!({"jsonrpc": "2.0", "id": id, "result": null})
     }
 
     fn update_work_done_progress(&mut self, message: &Value) {

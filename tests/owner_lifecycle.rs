@@ -2289,3 +2289,26 @@ fn owner_starts_reuses_dispatches_and_stops_without_leaking_output() {
     let listed = fixture.command(&["session", "list", "--workspace", workspace]);
     assert_eq!(listed["result"], json!([]));
 }
+
+#[test]
+fn progress_that_ends_before_its_token_is_answered_leaves_nothing_running() {
+    let fixture = Fixture::with_configuration(&[], "");
+    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
+    let workspace = fixture.workspace.to_str().unwrap();
+
+    let answer = fixture.command(&[
+        "raw",
+        "--workspace",
+        workspace,
+        "--server",
+        "fake",
+        "--method",
+        "test/progress-burst",
+        "--params-json",
+        "{}",
+    ]);
+
+    // The context leaves out an empty list.
+    assert_eq!(answer["context"].get("serverProgress"), None, "{answer}");
+    synchronization_stop(&fixture);
+}
