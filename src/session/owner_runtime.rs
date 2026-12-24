@@ -2591,10 +2591,10 @@ where
             };
             // ponytail: four 64 MiB frames plus task/JSON overhead; allocate incrementally if too high.
             // This bounds only unauthenticated work, not fairness under continuous hostile arrivals.
-            let Ok(permit) = Arc::clone(&admission).try_acquire_owned() else {
-                drop(stream);
-                connection_closed.send_replace(Instant::now());
-                continue;
+            // Excess clients wait in the listen backlog: a dropped one could not tell a busy Owner
+            // from a dead one.
+            let Ok(permit) = Arc::clone(&admission).acquire_owned().await else {
+                break;
             };
             let deadline = TokioInstant::now() + handshake_timeout;
             let connection_closed = connection_closed.clone();
@@ -3321,7 +3321,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_handshake_admission_is_bounded() {
+    async fn owner_handshake_admission_is_bounded_and_excess_clients_wait() {
         tokio_time::timeout(Duration::from_secs(5), async {
             let mut fixture = HandshakeFixture::new(Duration::from_secs(1)).await;
             let mut stalled = Vec::new();
@@ -3329,21 +3329,27 @@ mod tests {
                 stalled.push(fixture.connect().await);
             }
             assert_eq!(fixture.admission.available_permits(), 0);
-            for _ in 0..3 {
-                let mut excess = TcpStream::connect(&fixture.endpoint.address).await.unwrap();
-                tokio::select! {
-                    _ = fixture.entered.recv() => panic!("more than four authentication tasks admitted"),
-                    _ = assert_handshake_closed(&mut excess) => {}
-                }
-            }
-            assert!(fixture.entered.try_recv().is_err());
+            let mut excess = TcpStream::connect(&fixture.endpoint.address).await.unwrap();
+            write_owner_message(&mut excess, &fixture.request(OwnerRequest::Status))
+                .await
+                .unwrap();
+            assert!(
+                tokio_time::timeout(Duration::from_millis(100), fixture.entered.recv())
+                    .await
+                    .is_err(),
+                "more than four authentication tasks admitted"
+            );
             drop(stalled);
-            for _ in 0..4 {
+            let response: OwnerResponse = read_owner_message(&mut excess).await.unwrap();
+            assert!(response.ok);
+            for _ in 0..5 {
                 fixture.finished.recv().await.unwrap();
             }
             assert_eq!(fixture.admission.available_permits(), 4);
             fixture.stop().await;
-        }).await.expect("admission test watchdog");
+        })
+        .await
+        .expect("admission test watchdog");
     }
 
     #[tokio::test]
