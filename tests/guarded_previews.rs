@@ -126,7 +126,24 @@ impl Fixture {
     }
 
     fn evidence(&self) -> Value {
-        self.call(json!({"call": "evidence", "file": "main.rs"}))
+        self.evidence_of(&["main.rs"])
+    }
+
+    fn evidence_of(&self, files: &[&str]) -> Value {
+        self.call(json!({"call": "evidence", "files": files}))
+    }
+
+    fn uri(&self, file: &str) -> String {
+        url::Url::from_file_path(self.workspace.join(file))
+            .unwrap()
+            .to_string()
+    }
+
+    /// Only before the first call: an Owner keeps the settings it was started with.
+    fn configure(&self, settings: &str) {
+        let path = self.root.path().join("config/lspctl/config.toml");
+        let configuration = fs::read_to_string(&path).unwrap();
+        fs::write(path, format!("{configuration}{settings}")).unwrap();
     }
 
     /// Renames `foo` in every file.
@@ -134,7 +151,6 @@ impl Fixture {
         let changes = files
             .iter()
             .map(|file| {
-                let uri = url::Url::from_file_path(self.workspace.join(file)).unwrap();
                 let edits = json!([{
                     "range": {
                         "start": {"line": 0, "character": 3},
@@ -142,7 +158,7 @@ impl Fixture {
                     },
                     "newText": "bar"
                 }]);
-                (uri.to_string(), edits)
+                (self.uri(file), edits)
             })
             .collect::<serde_json::Map<_, _>>();
         json!({"changes": changes})
@@ -162,7 +178,9 @@ impl Fixture {
             .iter()
             .map(|file| self.target(file))
             .collect::<Vec<_>>();
-        self.call(self.preview_request(self.edit(files), json!(expected)))
+        let mut request = self.preview_request(self.edit(files), json!(expected));
+        request["evidence"] = self.evidence_of(files);
+        self.call(request)
     }
 
     fn preview_id(&self, files: &[&str]) -> String {
@@ -210,6 +228,10 @@ fn digest(bytes: &[u8]) -> String {
 fn success(output: &Output) -> Value {
     assert!(output.status.success(), "command failed: {output:?}");
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn rename(expected: Value) -> Value {
+    json!({"call": "rename", "file": "main.rs", "newName": "bar", "expected": expected})
 }
 
 #[test]
@@ -297,13 +319,102 @@ fn preview_edit_refuses_what_the_caller_did_not_verify() {
 }
 
 #[test]
+fn preview_edit_refuses_evidence_of_other_bytes() {
+    let fixture = Fixture::new(&[]);
+    let main = fixture.workspace.join("main.rs");
+    let earlier = fixture.target("main.rs");
+
+    let both = fixture.edit(&["main.rs", "other.rs"]);
+    let expected = json!([earlier, fixture.target("other.rs")]);
+    let data = fixture.refused(fixture.preview_request(both, expected), "proposal_stale");
+    assert_eq!(data["reasons"].as_array().unwrap().len(), 1);
+    assert_eq!(data["reasons"][0]["code"], "document_not_shown");
+    assert_eq!(
+        data["reasons"][0]["path"],
+        json!(fixture.workspace.join("other.rs"))
+    );
+
+    let mut request = fixture.preview_request(fixture.edit(&["main.rs"]), json!([earlier]));
+    let mut respelled = request["evidence"]["documents"][0].clone();
+    respelled["uri"] = json!(fixture.uri("main.rs").replace("main.rs", "%6Dain.rs"));
+    respelled["digest"] = json!(digest(b"earlier\n"));
+    request["evidence"]["documents"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, respelled.clone());
+    let data = fixture.refused(request.clone(), "proposal_stale");
+    assert_eq!(data["reasons"][0]["code"], "document_changed");
+
+    // The spelling alone is no reason to refuse.
+    respelled["digest"] = earlier["digest"].clone();
+    request["evidence"]["documents"] = json!([respelled]);
+    fixture.call(request.clone());
+
+    // The edit has no version, so only the evidence tells that its ranges are of other bytes.
+    fs::write(&main, "// new\nfn foo() {}\n").unwrap();
+    let current = fixture.target("main.rs");
+    request["expected"] = json!([current]);
+    let data = fixture.refused(request, "proposal_stale");
+    let reason = &data["reasons"][0];
+    assert_eq!(reason["code"], "document_changed");
+    assert_eq!(reason["path"], json!(main));
+    assert_eq!(reason["expectedDigest"], current["digest"]);
+    assert_eq!(reason["actualDigest"], earlier["digest"]);
+}
+
+#[test]
+fn preview_edit_refuses_evidence_of_another_workspace_or_server() {
+    let fixture = Fixture::new(&[]);
+    let expected = json!([fixture.target("main.rs")]);
+    let request = fixture.preview_request(fixture.edit(&["main.rs"]), expected);
+    let foreign = url::Url::from_file_path(fixture.root.path().join("foreign")).unwrap();
+
+    for (field, value) in [("workspaceUri", foreign.as_str()), ("server", "another")] {
+        let mut request = request.clone();
+        request["evidence"][field] = json!(value);
+        let data = fixture.refused(request, "proposal_stale");
+        assert_eq!(data["reasons"][0]["code"], "server_declaration", "{field}");
+    }
+}
+
+#[test]
+fn preview_edit_refuses_a_second_operation_on_changed_bytes() {
+    let fixture = Fixture::new(&[]);
+    let uri = fixture.uri("main.rs");
+    let respelled = uri.replace("main.rs", "%6Dain.rs");
+    let expected = json!([fixture.target("main.rs")]);
+
+    // On the output of the first operation, the second changes nothing with "bar" and something
+    // with "barn".
+    for new_text in ["bar", "barn"] {
+        let mut edits = fixture.edit(&["main.rs"])["changes"][&uri].clone();
+        edits[0]["newText"] = json!(new_text);
+        let document_change =
+            json!({"textDocument": {"uri": uri, "version": null}, "edits": edits});
+        for edit in [
+            json!({"changes": {(uri.as_str()): edits, (respelled.as_str()): edits}}),
+            json!({"documentChanges": [document_change, document_change]}),
+        ] {
+            let data = fixture.refused(
+                fixture.preview_request(edit, expected.clone()),
+                "unexpected_target",
+            );
+            assert_eq!(
+                data["changed"],
+                json!([{
+                    "path": fixture.workspace.join("main.rs"),
+                    "expectedDigest": expected[0]["digest"],
+                    "actualDigest": digest(format!("fn {new_text}() {{}}\n").as_bytes())
+                }])
+            );
+        }
+    }
+}
+
+#[test]
 fn preview_edit_refuses_resource_operations() {
     let fixture = Fixture::new(&[]);
-    let uri = |file: &str| {
-        url::Url::from_file_path(fixture.workspace.join(file))
-            .unwrap()
-            .to_string()
-    };
+    let uri = |file: &str| fixture.uri(file);
     let expected = json!([fixture.target("main.rs"), fixture.target("other.rs")]);
 
     // Each touches only expected files as far as it can, so that the kind alone is refused.
@@ -342,7 +453,6 @@ fn symlink_out_of_the_workspace_is_refused() {
 #[test]
 fn rename_is_limited_to_the_expected_files() {
     let fixture = Fixture::new(&["--rename-also=other.rs"]);
-    let rename = |expected: Value| json!({"call": "rename", "file": "main.rs", "newName": "bar", "expected": expected});
     let main = fixture.target("main.rs");
     let other = fixture.target("other.rs");
 
@@ -384,6 +494,127 @@ fn rename_refuses_a_changed_file_its_edit_leaves_alone() {
         data["changed"][0]["path"],
         json!(fixture.workspace.join("other.rs"))
     );
+}
+
+#[test]
+fn rename_refuses_an_edit_the_server_sent_on_its_own() {
+    for ending in ["edit", "error", "null"] {
+        let fixture = Fixture::new(&[&format!("--rename-callback={ending}")]);
+
+        let data = fixture.refused(
+            rename(json!([fixture.target("main.rs")])),
+            "server_edit_unguarded",
+        );
+
+        let main = fixture.workspace.join("main.rs");
+        assert_eq!(
+            data,
+            json!({"edits": 1, "paths": [main], "undiscardedPreviewIds": []}),
+            "{ending}"
+        );
+    }
+
+    // The command line keeps both the rename and the callback's Preview.
+    let fixture = Fixture::new(&["--rename-callback=edit"]);
+    let renamed = success(&fixture.cli(&[
+        "rename",
+        "--workspace",
+        fixture.workspace.to_str().unwrap(),
+        "--file",
+        fixture.workspace.join("main.rs").to_str().unwrap(),
+        "--line",
+        "0",
+        "--column",
+        "3",
+        "--new-name",
+        "bar",
+    ]));
+    let callback = renamed["applyEditLedger"][0]["previewId"].as_str().unwrap();
+    success(&fixture.cli(&["preview", "show", callback]));
+}
+
+#[test]
+fn rename_names_a_server_edit_it_could_not_discard() {
+    let fixture = Fixture::new(&[
+        "--rename-callback=edit",
+        "--corrupt-callback-preview=../state/lspctl/mutation-v1/previews",
+    ]);
+    let request = rename(json!([fixture.target("main.rs")]));
+
+    let output = fixture.call_in(&fixture.workspace, &request);
+
+    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failure["code"], "server_edit_unguarded", "{failure}");
+    let left = fs::read_dir(
+        fixture
+            .root
+            .path()
+            .join("state/lspctl/mutation-v1/previews"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().path().file_stem().unwrap().to_owned())
+    .map(|id| id.into_string().unwrap())
+    .collect::<Vec<_>>();
+    assert_eq!(left.len(), 1);
+    assert_eq!(failure["data"]["undiscardedPreviewIds"], json!(left));
+    assert_eq!(fixture.read("main.rs"), TEXT);
+}
+
+#[test]
+fn rename_refuses_more_than_the_server_may_hold_open() {
+    for (settings, data) in [
+        (
+            "[synchronization]\nmax_open_documents = 1\n",
+            json!({
+                "resource": "openDocuments",
+                "setting": "synchronization.max_open_documents",
+                "limit": 1,
+                "observed": 2
+            }),
+        ),
+        (
+            "[synchronization]\nmax_document_bytes = 20\nmax_total_text_bytes = 20\n",
+            json!({
+                "resource": "totalTextBytes",
+                "setting": "synchronization.max_total_text_bytes",
+                "limit": 20,
+                "observed": 2 * TEXT.len()
+            }),
+        ),
+    ] {
+        let fixture = Fixture::new(&[]);
+        fixture.configure(settings);
+        let expected = json!([fixture.target("main.rs"), fixture.target("other.rs")]);
+        assert_eq!(
+            fixture.refused(rename(expected), "resource_limit_exceeded"),
+            data
+        );
+    }
+}
+
+#[test]
+fn rename_names_an_expected_file_without_a_route() {
+    let fixture = Fixture::new(&[]);
+    let notes = fixture.workspace.join("notes.txt");
+    fs::write(&notes, TEXT).unwrap();
+
+    let expected = json!([fixture.target("main.rs"), fixture.target("notes.txt")]);
+    let data = fixture.refused(rename(expected), "server_selection_failed");
+
+    assert_eq!(data["path"], json!(notes));
+}
+
+#[test]
+fn rename_refuses_a_server_that_takes_no_document_contents() {
+    // The other scenarios announce no capabilities.
+    let fixture = Fixture::new(&["--scenario=fragmented"]);
+
+    let data = fixture.refused(
+        rename(json!([fixture.target("main.rs")])),
+        "capability_unavailable",
+    );
+
+    assert_eq!(data["provider"], "textSynchronization");
 }
 
 #[test]

@@ -50,21 +50,27 @@ names the missing files, to be read and passed next time.
 | Subject | Behaviour |
 |---|---|
 | Expected targets | at least one; one the edit does not touch is fine, one that no longer exists is refused |
+| Edits of one file | all computed on its expected bytes; a second operation that changes the output of the first is refused, also when it spells the path differently |
 | Create, rename, delete of a file | refused, even on expected files |
 | `rename` | shows every expected file to the server first; its own file must be one of them, and the server must accept Document contents |
-| `preview_edit` | needs the `Evidence` of the query its ranges come from, while the Owner that answered is alive |
+| Size of a `rename` | the expected files must fit `synchronization.max_open_documents` (128 by default) and `synchronization.max_total_text_bytes` together, because the server has to hold them all open |
+| Expected file without a language route | `rename` is refused with `server_selection_failed`; `data.path` names the file |
+| Edits the server sends on its own during a `rename` | refused with their Previews discarded, whatever the rename itself answers; the command line keeps them as separate Previews |
+| `preview_edit` | needs the `Evidence` of the query its ranges come from, while the Owner that answered is alive. The evidence must hold every file the edit touches, in its expected state: a query on one file proves nothing about the ranges in another |
 | Edit that changes nothing | `None`, and no Preview |
 | Record | `source.guard` holds the Owner generation and the expected targets the plan touches |
 | `apply` | refuses when a file, the plan or the Owner generation is no longer the recorded one; starts no Owner |
-| Repeated `apply` | returns the first Receipt and writes nothing |
+| Repeated `apply` | returns the first Receipt and writes nothing; so does an id that `lspctl apply` has applied, guarded or not (`already_applied`) |
 | `lspctl apply` | accepts guarded Previews with the same checks, and unguarded ones as before |
 
 An Owner that stopped, even from idleness, ends its guarded Previews: make a new one.
 
 | Refusal | Meaning | Retry |
 |---|---|---|
-| `unexpected_target` | `data.unexpected`: files not in the list; `data.changed`: files in another state; `data.unsupported`: file operations | after change |
-| `proposal_stale` | the evidence is of another Workspace or server (`server_declaration`), or of an Owner that is gone (`owner_generation`) | after change |
+| `unexpected_target` | `data.unexpected`: files not in the list; `data.changed`: files in another state, or edited twice; `data.unsupported`: file operations | after change |
+| `proposal_stale` | the evidence is of another Workspace or server (`server_declaration`), or of an Owner that is gone (`owner_generation`); or the server was shown a touched file in another state (`document_changed`) or not at all (`document_not_shown`), and `data.reasons[].path` names it | after change |
+| `server_edit_unguarded` | the server sent edits of its own during a `rename`: `data.edits` counts them, `data.paths` names their files as far as known, `data.undiscardedPreviewIds` the Previews that could not be discarded | never |
+| `resource_limit_exceeded` | more expected files, or more text, than the server may hold open: `data.setting`, `data.limit`, `data.observed` | after change |
 | `preview_stale` | the same at `apply`, or a file changed after the Preview | after change |
 | `preview_unguarded` | `apply` or `preview_discard` of a Preview made without expected targets | never |
 | `preview_foreign`, `receipt_foreign` | the record belongs to another Workspace | never |
