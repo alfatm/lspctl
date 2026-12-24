@@ -183,7 +183,8 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// `deadline` bounds the wait before dispatch, like `--deadline`.
+    /// `deadline` bounds the wait before dispatch, like `--deadline`. `docs/library.md` states when a
+    /// call ends after that.
     pub fn open(
         workspace: &Path,
         server: Option<&str>,

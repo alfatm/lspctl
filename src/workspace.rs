@@ -130,11 +130,33 @@ impl DocumentStore {
         }
     }
 
+    /// Brings a Document that a query names up to date with its file. This counts as use.
     pub(crate) fn refresh(
         &mut self,
         path: &Path,
         language_id: &str,
         synchronization: TextSynchronization,
+    ) -> Result<RefreshOutcome, ContractFailure> {
+        self.synchronize(path, language_id, synchronization, true)
+    }
+
+    /// The same for a Document that no query names. Its place in the eviction order stays, or the
+    /// refresh before each query would decide that order.
+    pub(crate) fn refresh_unqueried(
+        &mut self,
+        path: &Path,
+        language_id: &str,
+        synchronization: TextSynchronization,
+    ) -> Result<RefreshOutcome, ContractFailure> {
+        self.synchronize(path, language_id, synchronization, false)
+    }
+
+    fn synchronize(
+        &mut self,
+        path: &Path,
+        language_id: &str,
+        synchronization: TextSynchronization,
+        queried: bool,
     ) -> Result<RefreshOutcome, ContractFailure> {
         let (canonical, uri, text, digest) = match read_document(path, self.max_document_bytes) {
             Ok(document) => document,
@@ -182,7 +204,12 @@ impl DocumentStore {
             events.push(SynchronizationEvent::DidOpen(snapshot.clone()));
         }
 
-        self.use_clock = self.use_clock.saturating_add(1);
+        let last_used = if queried {
+            self.use_clock = self.use_clock.saturating_add(1);
+            self.use_clock
+        } else {
+            existing.map_or(0, |open| open.last_used)
+        };
         self.total_text_bytes = self
             .total_text_bytes
             .saturating_add(snapshot.text.len() as u64);
@@ -190,10 +217,10 @@ impl DocumentStore {
             uri.clone(),
             OpenDocument {
                 snapshot: snapshot.clone(),
-                last_used: self.use_clock,
+                last_used,
             },
         );
-        let mut eviction_events = self.evict_to_limits(&uri, synchronization)?;
+        let mut eviction_events = self.evict_to_limits(&uri, queried, synchronization)?;
         events.append(&mut eviction_events);
         Ok(RefreshOutcome { snapshot, events })
     }
@@ -215,7 +242,7 @@ impl DocumentStore {
         let mut refreshed = Vec::new();
         let mut failures = Vec::new();
         for (path, language_id) in inputs {
-            match self.refresh(&path, &language_id, synchronization) {
+            match self.refresh_unqueried(&path, &language_id, synchronization) {
                 Ok(outcome) => refreshed.push(outcome),
                 Err(failure) => failures.push(failure),
             }
@@ -281,6 +308,7 @@ impl DocumentStore {
     fn evict_to_limits(
         &mut self,
         active_uri: &str,
+        keep_active: bool,
         synchronization: TextSynchronization,
     ) -> Result<Vec<SynchronizationEvent>, ContractFailure> {
         let mut events = Vec::new();
@@ -290,7 +318,7 @@ impl DocumentStore {
             let candidate = self
                 .documents
                 .iter()
-                .filter(|(uri, _)| uri.as_str() != active_uri)
+                .filter(|(uri, _)| !keep_active || uri.as_str() != active_uri)
                 .min_by_key(|(_, open)| open.last_used)
                 .map(|(uri, _)| uri.clone());
             let Some(uri) = candidate else {

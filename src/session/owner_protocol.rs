@@ -1,7 +1,7 @@
 use std::{io, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub(crate) const OWNER_PROTOCOL_VERSION: u32 = 1;
@@ -72,6 +72,17 @@ pub(crate) enum OwnerRequest {
         trace_protocol: bool,
         apply_edits: bool,
     },
+}
+
+impl OwnerRequest {
+    /// Whether its sender must be told when it may have been carried out. Synchronized Documents
+    /// alone are no effect: the next query synchronizes them again.
+    pub(crate) fn has_effect(&self) -> bool {
+        matches!(
+            self,
+            Self::Dispatch { .. } | Self::RefreshDocuments { .. } | Self::Stop { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +174,38 @@ where
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+/// Replaces a response over the byte limit by a failure: the client would only see its connection
+/// close.
+pub(crate) async fn write_owner_response<W>(
+    output: &mut W,
+    response: &OwnerResponse,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
+    if bytes.len() <= OWNER_MESSAGE_LIMIT_BYTES {
+        return write_owner_frame(output, &bytes).await;
+    }
+    let failure = OwnerResponse::failure(
+        &response.owner_generation,
+        inbound_message_too_large(bytes.len(), OWNER_MESSAGE_LIMIT_BYTES),
+    );
+    write_owner_message(output, &failure).await
+}
+
+pub(crate) fn inbound_message_too_large(declared_size: usize, limit: usize) -> Value {
+    json!({
+        "category": "query",
+        "code": "inbound_message_too_large",
+        "message": "The language server sent more bytes than one message may hold.",
+        "stage": "await_response",
+        "delivery": "uncertain",
+        "retry": "unsafe",
+        "data": {"declaredSize": declared_size, "limit": limit}
+    })
+}
+
 pub(crate) async fn write_owner_message<W, T>(output: &mut W, value: &T) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -175,8 +218,15 @@ where
             "Owner protocol message exceeds its byte limit",
         ));
     }
+    write_owner_frame(output, &bytes).await
+}
+
+async fn write_owner_frame<W>(output: &mut W, bytes: &[u8]) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
     output.write_u32(bytes.len() as u32).await?;
-    output.write_all(&bytes).await?;
+    output.write_all(bytes).await?;
     output.flush().await
 }
 

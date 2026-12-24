@@ -33,8 +33,29 @@ Owner that is already running.
 | Edits | `preview_edit` and `rename` create a guarded Preview; `apply` writes it |
 | Empty result | check `Evidence.progress`: a server that is still indexing answers an empty list with success |
 | Open files changed on disk | refreshed before every query that depends on other files; one that cannot be read is listed in `Evidence.refresh_failures` and does not fail the query |
+| More files than `synchronization.max_open_documents` | the one whose last query is the oldest is closed first; the refresh above does not count as a query |
 | Owner of another build | refused with `owner_build_incompatible` and left running, because another client may be using it; after `lspctl session stop` the next query starts one of its own build. Two frontends share an Owner only when both are built from one lspctl commit |
 | Agent sessions | share one Owner: variables that name the calling agent are not passed to the server. One that the server needs is declared in its `environment` table |
+| Many clients at once | wait their turn; a caller needs no reconnect loop. Each Workspace has one Owner for a server, also when many clients start it together |
+| Server message over `protocol.max_message_bytes` | fails the running query with `inbound_message_too_large` and leaves the Owner alive. The message is skipped unread, so one that was no answer fails the query too |
+
+## Time limits and delivery
+
+A caller has to know whether a request that failed may still have been carried out, and no failure may keep it
+waiting for ever. A deadline alone cannot give both: the wait for a busy Owner is legitimate and has no natural length.
+So a client that waits also asks the Owner for its status, which a live Owner answers at any time, and gives up when
+that stays unanswered for 10 seconds. The cost is that a stopped Owner is noticed only after those 10 seconds.
+
+| Situation | Failure | `delivery` | At the latest after |
+|---|---|---|---|
+| The deadline passes before the request is dispatched, whether the Owner is busy, still starting or hung | `queue_deadline_exceeded` | `not_sent` | the deadline and 1 second |
+| No deadline, and the Owner does not answer from the start | `owner_unavailable` | `not_sent` | `session.owner_startup_timeout` |
+| The Owner hangs while it holds the request | `transport_failed` | `uncertain` | 11 seconds, whatever the deadline |
+| The Owner dies while it holds the request, or its answer is not valid | `transport_failed` | `uncertain` | at once |
+| The Owner lives but never answers a dispatched request | `transport_failed` | `uncertain` | the deadline, `request_timeout`, `session.cancellation_grace` and 10 seconds; without a deadline there is no limit |
+| `preview_edit` or `apply` of a guarded Preview while the Owner hangs | `owner_unavailable`, nothing written; the Preview stays good | `not_sent` | 10 seconds for each check of the Owner |
+
+lspctl sends no request a second time. `retry` is `safe` exactly where `delivery` is `not_sent` above.
 
 ## Guarded edits
 
