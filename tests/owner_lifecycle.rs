@@ -1364,6 +1364,57 @@ fn cross_file_query_refreshes_other_open_documents() {
     synchronization_stop(&fixture);
 }
 
+#[test]
+fn owner_of_another_build_is_refused_until_it_is_restarted() {
+    let fixture = Fixture::new();
+    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
+    let workspace = fixture.workspace.to_str().unwrap();
+    let query = [
+        "raw",
+        "--workspace",
+        workspace,
+        "--server",
+        "fake",
+        "--method",
+        "fixture/build",
+    ];
+    let context = fixture.command(&query)["context"].clone();
+    let (path, mut endpoint) = owner_endpoint(fixture._root.path(), Some(&context)).unwrap();
+
+    // An Owner from before the field existed names no build at all.
+    for owner_build in [Some("0123456789abcdef"), None] {
+        endpoint.as_object_mut().unwrap().remove("ownerBuild");
+        if let Some(owner_build) = owner_build {
+            endpoint["ownerBuild"] = json!(owner_build);
+        }
+        fs::write(&path, endpoint.to_string()).unwrap();
+
+        let refused = fixture.output(&query);
+        assert_eq!(refused.status.code(), Some(4));
+        let refused: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(refused["error"]["code"], "owner_build_incompatible");
+        let data = &refused["error"]["data"];
+        assert_eq!(data["ownerGeneration"], context["ownerGeneration"]);
+        assert_eq!(data["ownerBuild"].as_str(), owner_build);
+        let sessions = fixture.command(&["session", "list", "--workspace", workspace]);
+        assert_eq!(
+            sessions["result"][0]["ownerGeneration"],
+            context["ownerGeneration"]
+        );
+    }
+
+    let restarted = fixture.command(&["session", "restart", "--workspace", workspace]);
+    assert_eq!(
+        restarted["result"]["previousOwnerGeneration"],
+        context["ownerGeneration"]
+    );
+    assert_eq!(
+        fixture.command(&query)["context"]["ownerGeneration"],
+        restarted["result"]["ownerGeneration"]
+    );
+    synchronization_stop(&fixture);
+}
+
 struct ReleaseWriteGateOnDrop(PathBuf);
 
 impl Drop for ReleaseWriteGateOnDrop {

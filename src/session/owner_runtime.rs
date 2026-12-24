@@ -275,6 +275,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
         owner_pid: std::process::id(),
         started_at,
         state: "starting".to_owned(),
+        owner_build: Some(env!("LSPCTL_BUILD_COMMIT").to_owned()),
         failure: None,
     };
     write_endpoint(&bootstrap.endpoint_path, &endpoint)?;
@@ -3222,6 +3223,7 @@ mod tests {
                 owner_pid: 0,
                 started_at: String::new(),
                 state: "ready".to_owned(),
+                owner_build: None,
                 failure: None,
             };
             let admission = Arc::new(Semaphore::new(OWNER_HANDSHAKE_LIMIT));

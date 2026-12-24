@@ -32,6 +32,7 @@ Owner that is already running.
 | Edits | an existing Preview can be shown, applied or discarded; the library does not create one |
 | Empty result | check `Evidence.progress`: a server that is still indexing answers an empty list with success |
 | Open files changed on disk | refreshed before every query that depends on other files; one that cannot be read is listed in `Evidence.refresh_failures` and does not fail the query |
+| Owner of another build | refused with `owner_build_incompatible` and left running, because another client may be using it; after `lspctl session stop` the next query starts one of its own build. Two frontends share an Owner only when both are built from one lspctl commit |
 
 ## No stability promise
 

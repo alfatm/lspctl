@@ -530,6 +530,21 @@
       ]
     },
     {
+      "code": "owner_build_incompatible",
+      "category": "unavailable",
+      "exitCode": 4,
+      "stage": "discover_owner",
+      "delivery": "not_sent",
+      "retry": "after_change",
+      "data": [
+        "clientBuild",
+        "ownerBuild?",
+        "ownerGeneration",
+        "server",
+        "workspaceUri"
+      ]
+    },
+    {
       "code": "owner_queue_full",
       "category": "unavailable",
       "exitCode": 4,
@@ -1153,6 +1168,7 @@
     "owner": [
       "owner_unavailable",
       "owner_protocol_incompatible",
+      "owner_build_incompatible",
       "owner_queue_full",
       "queue_deadline_exceeded",
       "server_executable_unavailable",
@@ -1289,6 +1305,7 @@
       "project_trust_required",
       "project_trust_changed",
       "project_trust_denied",
+      "owner_build_incompatible",
       "server_executable_unavailable",
       "server_start_failed",
       "initialization_failed"
@@ -1765,6 +1782,7 @@
     "candidates": "array<string>",
     "capabilityPath": "string",
     "changedFields": "array<string>",
+    "clientBuild": "string",
     "clientVersion": "integer>=1",
     "collectedBytes": "integer>=0",
     "column": "integer>=0",
@@ -1799,6 +1817,7 @@
     "observed": "array<shape:manifestEntry>",
     "operationIndex": "integer>=0",
     "osCode": "integer",
+    "ownerBuild": "string",
     "ownerGeneration": "generation-id",
     "ownerVersion": "integer>=1",
     "partialItemCount": "integer>=0",

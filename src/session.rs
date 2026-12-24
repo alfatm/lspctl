@@ -487,6 +487,7 @@ pub(crate) async fn connect_or_start_owner(
     if let Some(endpoint) = read_endpoint(&paths.endpoint_path(&authorized.session_identity))
         && probe_endpoint(&endpoint).await.is_ok()
     {
+        require_same_build(&endpoint)?;
         return Ok(endpoint);
     }
     reauthorize_project_launch(configuration, authorized)?;
@@ -497,6 +498,7 @@ pub(crate) async fn connect_or_start_owner(
         && probe_endpoint(&endpoint).await.is_ok()
     {
         drop(startup_lock);
+        require_same_build(&endpoint)?;
         return Ok(endpoint);
     }
     let generation = format!("gen_{}", random_hex(16)?);
@@ -580,6 +582,36 @@ pub(crate) async fn connect_or_start_owner(
         &authorized.session_identity,
         "startup_deadline_exceeded",
     ))
+}
+
+/// Builds with one protocol version may still answer differently. The Owner is left running,
+/// because another client may be using it.
+fn require_same_build(endpoint: &OwnerEndpoint) -> Result<(), ContractFailure> {
+    let client_build = env!("LSPCTL_BUILD_COMMIT");
+    if endpoint.owner_build.as_deref() == Some(client_build) {
+        return Ok(());
+    }
+    let mut data = json!({
+        "clientBuild": client_build,
+        "ownerGeneration": endpoint.owner_generation,
+        "server": endpoint.server,
+        "workspaceUri": endpoint.workspace_uri
+    });
+    if let Some(owner_build) = &endpoint.owner_build {
+        data["ownerBuild"] = json!(owner_build);
+    }
+    Err(ContractFailure {
+        exit_code: 4,
+        category: "unavailable",
+        code: "owner_build_incompatible",
+        message:
+            "The live Owner was started by another lspctl build; stop its Session to use this one."
+                .to_owned(),
+        stage: "discover_owner",
+        delivery: "not_sent",
+        retry: "after_change",
+        data,
+    })
 }
 
 fn reauthorize_project_launch(
