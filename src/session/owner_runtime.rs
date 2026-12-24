@@ -76,10 +76,24 @@ pub(crate) struct OwnerBootstrap {
     pub(crate) launch_path: PathBuf,
 }
 
+/// Settles whether a request is dispatched or answered as never sent. The loop that dispatches and the
+/// connection that waits run at the same time, and a request both had would be reported as safe to
+/// repeat although the server has it.
+#[derive(Clone, Default)]
+struct RequestClaim(Arc<AtomicBool>);
+
+impl RequestClaim {
+    /// True for the first caller only.
+    #[must_use]
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
 struct PendingOwnerRequest {
     request: OwnerRequest,
     response: oneshot::Sender<OwnerResponse>,
-    dispatched: oneshot::Sender<()>,
+    claim: RequestClaim,
     delivered: oneshot::Receiver<()>,
     cancelled: watch::Receiver<bool>,
 }
@@ -417,10 +431,10 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
             }
             pending = controls_rx.recv() => {
                 let Some(pending) = pending else { break };
-                if *pending.cancelled.borrow() {
+                let claimed = pending.claim.take();
+                if !claimed {
                     continue;
                 }
-                let _ = pending.dispatched.send(());
                 match pending.request {
                     OwnerRequest::Stop { force } => {
                         draining.store(true, Ordering::Release);
@@ -475,10 +489,10 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
             }
             pending = requests_rx.recv(), if active_queries.is_empty() => {
                 let Some(pending) = pending else { break };
-                if *pending.cancelled.borrow() {
+                let claimed = pending.claim.take();
+                if !claimed {
                     continue;
                 }
-                let _ = pending.dispatched.send(());
                 match pending.request {
                     OwnerRequest::Status => unreachable!("status is served by the Owner listener"),
                     OwnerRequest::Capabilities => {
@@ -2805,8 +2819,8 @@ async fn handle_owner_connection(
         write_owner_response(&mut stream, &response).await?;
         return Ok(());
     }
-    let (response_tx, response_rx) = oneshot::channel();
-    let (dispatched_tx, dispatched_rx) = oneshot::channel();
+    let (response_tx, mut response_rx) = oneshot::channel();
+    let claim = RequestClaim::default();
     let (delivered_tx, delivered_rx) = oneshot::channel();
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let queue_deadline = request.queue_deadline_ms.map(Duration::from_millis);
@@ -2822,7 +2836,7 @@ async fn handle_owner_connection(
     let pending = PendingOwnerRequest {
         request: request.request,
         response: response_tx,
-        dispatched: dispatched_tx,
+        claim: claim.clone(),
         delivered: delivered_rx,
         cancelled: cancel_rx,
     };
@@ -2847,62 +2861,42 @@ async fn handle_owner_connection(
         write_owner_response(&mut stream, &failure).await?;
         return Ok(());
     }
-    if let Some(queue_deadline) = queue_deadline {
-        let mut response_rx = response_rx;
-        let mut dispatched_rx = dispatched_rx;
-        tokio::select! {
-            response = &mut response_rx => {
-                if let Ok(response) = response {
-                    write_owner_response(&mut stream, &response).await?;
-                    let _ = delivered_tx.send(());
-                }
-            }
-            _ = &mut dispatched_rx => {
-                await_owner_response(
-                    &mut stream,
-                    response_rx,
-                    delivered_tx,
-                    cancel_tx,
-                ).await?;
-            }
-            _ = tokio_time::sleep(queue_deadline) => {
-                let _ = cancel_tx.send(true);
-                let failure = OwnerResponse::failure(
-                    &endpoint.owner_generation,
-                    queue_deadline_failure(queue_deadline),
-                );
-                write_owner_response(&mut stream, &failure).await?;
-            }
-            disconnected = stream.read_u8() => {
-                let _ = disconnected;
-                let _ = cancel_tx.send(true);
-            }
+    let waited = match queue_deadline {
+        Some(limit) => {
+            tokio_time::timeout(limit, owner_answer(&mut stream, &mut response_rx)).await
         }
-    } else {
-        await_owner_response(&mut stream, response_rx, delivered_tx, cancel_tx).await?;
+        None => Ok(owner_answer(&mut stream, &mut response_rx).await),
+    };
+    let expired = waited.is_err() && claim.take();
+    if let (true, Some(queue_deadline)) = (expired, queue_deadline) {
+        let failure = queue_deadline_failure(queue_deadline);
+        let failure = OwnerResponse::failure(&endpoint.owner_generation, failure);
+        return write_owner_response(&mut stream, &failure).await;
     }
+    let answer = match waited {
+        Ok(answer) => answer,
+        // It was dispatched as the deadline passed.
+        Err(_) => owner_answer(&mut stream, &mut response_rx).await,
+    };
+    let Some(answer) = answer else {
+        let _ = claim.take();
+        let _ = cancel_tx.send(true);
+        return Ok(());
+    };
+    write_owner_response(&mut stream, &answer).await?;
+    let _ = delivered_tx.send(());
     Ok(())
 }
 
-async fn await_owner_response(
+/// `None` when the client is gone.
+async fn owner_answer(
     stream: &mut TcpStream,
-    response_rx: oneshot::Receiver<OwnerResponse>,
-    delivered_tx: oneshot::Sender<()>,
-    cancel_tx: watch::Sender<bool>,
-) -> io::Result<()> {
+    response: &mut oneshot::Receiver<OwnerResponse>,
+) -> Option<OwnerResponse> {
     tokio::select! {
-        response = response_rx => {
-            if let Ok(response) = response {
-                write_owner_response(stream, &response).await?;
-                let _ = delivered_tx.send(());
-            }
-        }
-        disconnected = stream.read_u8() => {
-            let _ = disconnected;
-            let _ = cancel_tx.send(true);
-        }
+        response = response => response.ok(),
+        _ = stream.read_u8() => None,
     }
-    Ok(())
 }
 
 fn queue_deadline_failure(deadline: Duration) -> Value {
@@ -3185,7 +3179,8 @@ async fn fail_queued_requests(
 ) {
     let mut deliveries = Vec::new();
     while let Ok(pending) = requests.try_recv() {
-        if !*pending.cancelled.borrow() {
+        let claimed = pending.claim.take();
+        if claimed {
             let _ = pending
                 .response
                 .send(OwnerResponse::failure(owner_generation, failure.clone()));
@@ -3590,7 +3585,7 @@ mod tests {
                 "queued Query inherited the handshake deadline"
             );
             assert!(!*pending.cancelled.borrow());
-            pending.dispatched.send(()).unwrap();
+            assert!(pending.claim.take());
             assert!(
                 tokio_time::timeout(
                     Duration::from_millis(200),
@@ -3618,6 +3613,38 @@ mod tests {
         })
         .await
         .expect("authenticated Query test watchdog");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn request_that_expires_while_it_is_dispatched_has_one_outcome() {
+        const ROUNDS: usize = 1000;
+        let mut fixture = HandshakeFixture::new(Duration::from_secs(5)).await;
+        let mut dispatched_rounds = 0;
+        for round in 0..ROUNDS {
+            let mut stream = fixture.connect().await;
+            let mut request = fixture.request(OwnerRequest::Capabilities);
+            request.queue_deadline_ms = Some(2);
+            write_owner_message(&mut stream, &request).await.unwrap();
+            let pending = fixture.requests.recv().await.unwrap();
+            // Sweeps the moment of the dispatch across the deadline, without yielding to a timer.
+            let dispatch = Instant::now() + Duration::from_micros(1000 + (round % 100) as u64 * 25);
+            while Instant::now() < dispatch {
+                std::hint::spin_loop();
+            }
+            let dispatched = pending.claim.take();
+            if dispatched {
+                dispatched_rounds += 1;
+                let result = OwnerResponse::success(&fixture.endpoint.owner_generation, json!({}));
+                let _ = pending.response.send(result);
+            }
+            let response: OwnerResponse = read_owner_message(&mut stream).await.unwrap();
+            assert_eq!(response.ok, dispatched, "round {round}: {response:?}");
+        }
+        assert!(
+            (1..ROUNDS).contains(&dispatched_rounds),
+            "the deadline was never near the dispatch"
+        );
+        fixture.stop().await;
     }
 
     #[test]
