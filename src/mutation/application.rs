@@ -451,7 +451,9 @@ fn manifest_is_directory(manifest: &[ManifestEntry], path: &Path) -> bool {
         .is_some_and(|entry| entry.resource_kind == ResourceKind::Directory)
 }
 
-/// Seals an abandoned staged or committing journal into exact Recovery evidence.
+/// Seals the files as they are now into exact Recovery evidence, also when they were sealed before: a file changed
+/// since then would leave no Recovery command that is accepted. Rollback still proves every step by the journal, not
+/// by this evidence.
 pub(crate) fn reconcile_recovery_status(
     store: &MutationStateStore,
     initial: TransactionRecord,
@@ -484,27 +486,37 @@ pub(crate) fn reconcile_recovery_status(
         Err(failure) if failure.code == "recovery_not_found" => return Ok(None),
         Err(failure) => return Err(failure),
     };
-    if !matches!(
+    let sealed = !matches!(
         transaction.state,
         TransactionState::Staged | TransactionState::Committing
-    ) {
-        return Ok(Some(transaction));
-    }
-    let planner = WorkspaceEditPlanner::open(
+    );
+    let current = WorkspaceEditPlanner::open(
         &transaction.workspace_path,
         PositionEncoding::Utf8,
         preview_limits,
         mutation_limits,
     )
-    .map_err(|problem| unsupported_filesystem_failure(&transaction.workspace_uri, &[problem]))?;
-    let current = inspect_transaction_manifest(&planner, &transaction).map_err(|problems| {
-        unsupported_filesystem_failure(&transaction.workspace_uri, &problems)
-    })?;
+    .map_err(|problem| vec![problem])
+    .and_then(|planner| inspect_transaction_manifest(&planner, &transaction));
+    let current = match current {
+        Ok(current) => current,
+        // The earlier evidence still tells what to look at.
+        Err(_) if sealed => return Ok(Some(transaction)),
+        Err(problems) => {
+            return Err(unsupported_filesystem_failure(
+                &transaction.workspace_uri,
+                &problems,
+            ));
+        }
+    };
+    if sealed && transaction.observed_manifest == current {
+        return Ok(Some(transaction));
+    }
     let abandoned_commit = transaction.state == TransactionState::Committing
         || !manifest_mismatches(&transaction.before_manifest, &current).is_empty();
     transaction.observed_manifest = current;
     transaction.manifest_digest = manifest_digest(&transaction.observed_manifest);
-    if abandoned_commit {
+    if abandoned_commit && !sealed {
         transaction.state = TransactionState::RecoveryRequired;
         transaction.cleanup_pending = true;
     }
@@ -3704,17 +3716,34 @@ mod tests {
                     store.read_transaction(&id).unwrap().state,
                     TransactionState::RecoveryRequired
                 );
-                let accepted = recover_accept_current(
+                // The user repairs the file first: the old digest is refused, a new status gives one that works.
+                fs::write(&file, b"repaired").unwrap();
+                let accept = |digest: &str| {
+                    recover_accept_current(&store, &id, digest, &previews, &receipts, &mutation)
+                };
+                let refused = accept(&transaction.manifest_digest).unwrap_err();
+                assert_eq!(refused.code, "recovery_conflict");
+                let transaction = reconcile_recovery_status(
+                    &store,
+                    store.read_transaction(&id).unwrap(),
+                    &previews,
+                    &mutation,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(transaction.state, TransactionState::RecoveryRequired);
+                let unproven = recover_rollback(
                     &store,
                     &id,
                     &transaction.manifest_digest,
                     &previews,
                     &receipts,
                     &mutation,
-                )
-                .unwrap();
+                );
+                assert_eq!(unproven.unwrap_err().code, "recovery_failed");
+                let accepted = accept(&transaction.manifest_digest).unwrap();
                 assert_eq!(accepted["outcome"], "accepted_current");
-                assert_eq!(fs::read(&file).unwrap(), b"external");
+                assert_eq!(fs::read(&file).unwrap(), b"repaired");
             } else {
                 assert_eq!(result.unwrap()["outcome"], "restored");
             }
