@@ -365,8 +365,8 @@ fn client_that_is_not_admitted_waits_until_its_deadline() {
     let workspace = fixture.workspace();
     success(fixture.spawn_text_query(&workspace));
     let address = fixture.endpoint().1["address"].as_str().unwrap().to_owned();
-    // Peers that never authenticate take every handshake the Owner admits at once.
-    let stalled = (0..4)
+    // Peers that never authenticate take every handshake: four at once, each for a second.
+    let stalled = (0..12)
         .map(|_| TcpStream::connect(&address).unwrap())
         .collect::<Vec<_>>();
 

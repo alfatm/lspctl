@@ -50,9 +50,10 @@ that is skipped may not simply fail the running query:
 | Answer to a query | the query fails with `inbound_message_too_large` |
 | Request of the server | the server gets an error (`-32603`) and the query goes on; an edit is listed as rejected in the ledger of the query |
 | `window/logMessage`, `window/showMessage`, `telemetry/event`, `$/logTrace` | dropped, and the query goes on |
-| Anything else, also when its first 4 KiB do not tell what it is, and any message during initialization | the state of the server is unknown: the Owner ends, the running query fails with `protocol_failed` (`uncertain`), waiting ones with `owner_unavailable` (`not_sent`) |
+| Anything else, also when its first 4 KiB do not tell what it is | the state of the server is unknown: the Owner ends, the running query fails with `protocol_failed` (`uncertain`), waiting ones with `owner_unavailable` (`not_sent`) |
+| Any message during initialization | the start fails with `initialization_failed` |
 
-The last row costs a restart of the server for a very large `$/progress` or `textDocument/publishDiagnostics`. Raise the
+Ending the Owner costs a restart of the server for a very large `$/progress` or `textDocument/publishDiagnostics`. Raise the
 limit for a server that sends them.
 
 ## Time limits and delivery
@@ -62,9 +63,13 @@ waiting for ever. A deadline alone cannot give both: the wait for a busy Owner i
 So a client that waits also asks the Owner for its status, which a live Owner answers at any time, and gives up when
 that stays unanswered for 10 seconds. The cost is that a stopped Owner is noticed only after those 10 seconds.
 
+The limit rests on how long other connections can hold back a live Owner. It reads four requests at a time and drops a
+connection that sends nothing for 1 second, or whose request is not complete after 5. So about thirty silent
+connections at once, or eight that send slowly, can make a live Owner look hung.
+
 | Situation | Failure | `delivery` | At the latest after |
 |---|---|---|---|
-| The deadline passes before the request is dispatched, whether the Owner is busy, still starting or hung | `queue_deadline_exceeded` | `not_sent` | the deadline and 1 second |
+| The deadline passes before the request is dispatched, because the Owner is busy or still starting, or hung before it got the request | `queue_deadline_exceeded` | `not_sent` | the deadline and 1 second; 1 second more for every four silent connections that came first |
 | No deadline, and the Owner does not answer from the start | `owner_unavailable` | `not_sent` | `session.owner_startup_timeout` |
 | The Owner hangs while it holds the request | `transport_failed` | `uncertain` | 11 seconds, whatever the deadline |
 | The Owner dies while it holds the request, or its answer is not valid | `transport_failed` | `uncertain` | at once |

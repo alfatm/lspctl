@@ -47,12 +47,14 @@ use crate::{
 };
 use owner_protocol::{
     AuthenticatedOwnerRequest, OWNER_PROTOCOL_VERSION, OwnerEndpoint, OwnerLaunchSettings,
-    OwnerRequest, OwnerResponse, parse_duration, read_owner_message, write_owner_message,
+    OwnerRequest, OwnerResponse, encode_owner_message, parse_duration, read_owner_message,
+    write_owner_frame,
 };
 use owner_runtime::{OwnerBootstrap, read_launch_settings, run_owner};
 
-/// How long an Owner may answer nothing before it counts as hung. Longer than its handshake timeout,
-/// because connections that send nothing can hold back every other one for that long.
+/// How long an Owner may answer nothing before it counts as hung. A live one is slow to answer only
+/// while other connections take its handshakes, four at a time: 1 second for those that send nothing,
+/// at most 5 for those that send slowly. So the limit outlasts some thirty silent connections.
 const OWNER_SILENCE_LIMIT: Duration = Duration::from_secs(10);
 const OWNER_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const OWNER_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1182,7 +1184,6 @@ async fn exchange_frames(
     queue_deadline: Option<Duration>,
     sent: &mut bool,
 ) -> io::Result<OwnerResponse> {
-    let mut stream = TcpStream::connect(&endpoint.address).await?;
     let authenticated = AuthenticatedOwnerRequest {
         owner_protocol_version: OWNER_PROTOCOL_VERSION,
         session_identity: endpoint.session_identity.clone(),
@@ -1191,7 +1192,10 @@ async fn exchange_frames(
         queue_deadline_ms: queue_deadline.map(|deadline| deadline.as_millis() as u64),
         request,
     };
-    write_owner_message(&mut stream, &authenticated).await?;
+    // Before it connects: the Owner drops a connection that sends nothing, and this may take long.
+    let message = encode_owner_message(&authenticated)?;
+    let mut stream = TcpStream::connect(&endpoint.address).await?;
+    write_owner_frame(&mut stream, &message).await?;
     *sent = true;
     let response: OwnerResponse = read_owner_message(&mut stream).await?;
     if response.owner_protocol_version != OWNER_PROTOCOL_VERSION

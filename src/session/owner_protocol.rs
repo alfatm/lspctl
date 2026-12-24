@@ -161,7 +161,21 @@ where
     R: AsyncRead + Unpin,
     T: for<'de> Deserialize<'de>,
 {
-    let length = input.read_u32().await? as usize;
+    read_owner_message_within(input, Duration::MAX).await
+}
+
+/// Fails when no byte arrives for `silence`.
+pub(crate) async fn read_owner_message_within<R, T>(
+    input: &mut R,
+    silence: Duration,
+) -> io::Result<T>
+where
+    R: AsyncRead + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut length = [0; 4];
+    read_exact_within(input, &mut length, silence).await?;
+    let length = u32::from_be_bytes(length) as usize;
     if length > OWNER_MESSAGE_LIMIT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -169,9 +183,26 @@ where
         ));
     }
     let mut bytes = vec![0; length];
-    input.read_exact(&mut bytes).await?;
+    read_exact_within(input, &mut bytes, silence).await?;
     serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+async fn read_exact_within<R>(input: &mut R, bytes: &mut [u8], silence: Duration) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let count = tokio::time::timeout(silence, input.read(&mut bytes[filled..]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "the peer sent nothing"))??;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        filled += count;
+    }
+    Ok(())
 }
 
 /// Replaces a response over the byte limit by a failure: the client would only see its connection
@@ -211,6 +242,10 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
+    write_owner_frame(output, &encode_owner_message(value)?).await
+}
+
+pub(crate) fn encode_owner_message(value: &impl Serialize) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     if bytes.len() > OWNER_MESSAGE_LIMIT_BYTES {
         return Err(io::Error::new(
@@ -218,10 +253,10 @@ where
             "Owner protocol message exceeds its byte limit",
         ));
     }
-    write_owner_frame(output, &bytes).await
+    Ok(bytes)
 }
 
-async fn write_owner_frame<W>(output: &mut W, bytes: &[u8]) -> io::Result<()>
+pub(crate) async fn write_owner_frame<W>(output: &mut W, bytes: &[u8]) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {

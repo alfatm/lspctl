@@ -37,7 +37,7 @@ use super::{
     owner_protocol::{
         AuthenticatedOwnerRequest, OWNER_PROTOCOL_VERSION, OWNER_QUEUE_LIMIT, OwnerDocumentInput,
         OwnerEndpoint, OwnerLaunchSettings, OwnerRequest, OwnerResponse,
-        constant_time_token_matches, inbound_message_too_large, read_owner_message,
+        constant_time_token_matches, inbound_message_too_large, read_owner_message_within,
         write_owner_response,
     },
     process_supervision::SupervisedServerProcess,
@@ -61,7 +61,12 @@ const STATELESS_NOTIFICATIONS: [&str; 4] = [
 ];
 const OWNER_LOCK_PATIENCE: Duration = Duration::from_secs(1);
 const OWNER_HANDSHAKE_LIMIT: usize = 4;
+/// Bounds the whole handshake: a request may be as large as the protocol allows, on a machine under
+/// load.
 const OWNER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds the wait for the next bytes of it. A client has its request ready before it connects, and
+/// one that sends nothing holds back the others.
+const OWNER_HANDSHAKE_SILENCE: Duration = Duration::from_secs(1);
 
 pub(crate) struct OwnerBootstrap {
     pub(crate) session_identity: String,
@@ -2774,7 +2779,8 @@ where
         if TokioInstant::now() >= deadline {
             return Err(timeout_error());
         }
-        let request: AuthenticatedOwnerRequest = read_owner_message(stream).await?;
+        let request: AuthenticatedOwnerRequest =
+            read_owner_message_within(stream, OWNER_HANDSHAKE_SILENCE).await?;
         let authenticated = request.owner_protocol_version == OWNER_PROTOCOL_VERSION
             && request.session_identity == endpoint.session_identity
             && request.owner_generation == endpoint.owner_generation
@@ -3336,7 +3342,10 @@ fn rfc3339_after(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::owner_protocol::write_owner_message, *};
+    use super::{
+        super::owner_protocol::{read_owner_message, write_owner_message},
+        *,
+    };
     use tokio::io::AsyncWriteExt;
 
     struct HandshakeFixture {
@@ -3553,6 +3562,48 @@ mod tests {
         })
         .await
         .expect("handshake deadline test watchdog");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn owner_handshake_ends_soon_only_for_a_silent_peer() {
+        let fixture = HandshakeFixture::new(OWNER_HANDSHAKE_TIMEOUT).await;
+        let mut request = Vec::new();
+        write_owner_message(&mut request, &fixture.request(OwnerRequest::Status))
+            .await
+            .unwrap();
+        let pause = Duration::from_millis(900);
+        // `[pieces of the request, seconds after which the handshake is over, admitted]`
+        for (pieces, sent, seconds, admitted) in [
+            (4, 0, 1.0, false),
+            (4, 2, 1.9, false),
+            (4, 4, 2.7, true),
+            (8, 8, 5.0, false),
+        ] {
+            let (mut peer, mut server) = tokio::io::duplex(request.len());
+            let permit = Arc::clone(&fixture.admission).try_acquire_owned().unwrap();
+            let started = TokioInstant::now();
+            let handshake = authenticate_owner_connection(
+                &mut server,
+                &fixture.endpoint,
+                permit,
+                started + OWNER_HANDSHAKE_TIMEOUT,
+            );
+            let sending = async {
+                for piece in request.chunks(request.len().div_ceil(pieces)).take(sent) {
+                    peer.write_all(piece).await.unwrap();
+                    tokio_time::sleep(pause).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            let result = tokio::select! {
+                result = handshake => result,
+                () = sending => unreachable!("the peer keeps its connection open"),
+            };
+            let case = format!("{sent} of {pieces} pieces");
+            assert_eq!(result.is_ok(), admitted, "{case}");
+            let took = started.elapsed().as_secs_f64();
+            assert!((took - seconds).abs() < 0.05, "{case}: {took} seconds");
+        }
     }
 
     #[tokio::test]
