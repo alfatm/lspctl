@@ -718,12 +718,8 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     return ExitCode::from(1);
                 }
                 if let Some(release) = message.pointer("/params/releaseMarker").and_then(Value::as_str) {
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while !std::path::Path::new(release).is_file() {
-                        if Instant::now() >= deadline {
-                            return ExitCode::from(1);
-                        }
-                        thread::sleep(Duration::from_millis(2));
+                    if !wait_for_release(release) {
+                        return ExitCode::from(1);
                     }
                 } else {
                     let sleep_ms = message
@@ -787,19 +783,44 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                 return notification_flood(input, &mut output, event_log, &message);
             }
             Some("test/large-message") => {
-                let filler = "x".repeat(message["params"]["bytes"].as_u64().unwrap() as usize);
-                let sent = if message["params"]["notification"] == true {
-                    let notification = json!({
-                        "jsonrpc": "2.0",
-                        "method": "window/logMessage",
-                        "params": {"type": 3, "message": filler}
-                    });
-                    write_frame(&mut output, &notification, scenario)
-                        .and_then(|()| result(&mut output, &message, Value::Null, scenario))
-                } else {
-                    result(&mut output, &message, json!(filler), scenario)
+                let params = &message["params"];
+                let filler = "x".repeat(params["bytes"].as_u64().unwrap() as usize);
+                let Some(start) = params["start"].as_str() else {
+                    if result(&mut output, &message, json!(filler), scenario).is_err() {
+                        return ExitCode::from(1);
+                    }
+                    continue;
                 };
-                if sent.is_err() {
+                // The order of the members matters, and `json!` would sort them.
+                let body = [start, &filler, params["end"].as_str().unwrap()].concat();
+                let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+                let hold = |when: &str| {
+                    params["hold"] != when || {
+                        std::fs::write(params["marker"].as_str().unwrap(), b"ready\n").is_ok()
+                            && wait_for_release(params["releaseMarker"].as_str().unwrap())
+                    }
+                };
+                let edit = params.get("uri").map(|uri| {
+                    let start = json!({"line": 0, "character": 0});
+                    let end = json!({"line": 0, "character": 3});
+                    let edits = json!([{"range": {"start": start, "end": end}, "newText": "new"}]);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "fixture-late-edit",
+                        "method": "workspace/applyEdit",
+                        "params": {"edit": {"changes": {(uri.as_str().unwrap()): edits}}}
+                    })
+                });
+                let sent = hold("before")
+                    && write_raw_stdout(&mut output, frame.as_bytes()).is_ok()
+                    && hold("after")
+                    && edit.is_none_or(|edit| write_frame(&mut output, &edit, scenario).is_ok());
+                if !sent {
+                    return ExitCode::from(1);
+                }
+                let answer = (params["answered"] == true)
+                    .then(|| read_callback_message(&mut input, &mut open_documents));
+                if result(&mut output, &message, json!(answer), scenario).is_err() {
                     return ExitCode::from(1);
                 }
             }
@@ -834,6 +855,17 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
             _ => {}
         }
     }
+}
+
+fn wait_for_release(marker: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::path::Path::new(marker).is_file() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    true
 }
 
 fn notification_flood(

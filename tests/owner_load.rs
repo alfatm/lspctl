@@ -136,6 +136,38 @@ impl Fixture {
         client
     }
 
+    /// Whatever edit arrives while it is the active request is written to the files.
+    fn spawn_editing_command(&self) -> Child {
+        self.command(&[
+            "execute-command",
+            "--workspace",
+            self.workspace().to_str().unwrap(),
+            "--server",
+            "fake",
+            "--command",
+            "fixture.run",
+            "--apply-edits",
+        ])
+        .spawn()
+        .unwrap()
+    }
+
+    /// Returns once the Owner has the request, whether it waits or runs.
+    fn wait_until_accepted(&self, method: &str) {
+        wait_until("the Owner has the request", || {
+            let workspace = self.workspace();
+            let selection = [
+                "session",
+                "status",
+                "--workspace",
+                workspace.to_str().unwrap(),
+            ];
+            let status = envelope(&self.command(&selection).output().unwrap());
+            let status = &status["result"];
+            status["queueDepth"] == 1 || status["activeQuery"]["method"] == method
+        });
+    }
+
     fn endpoint(&self) -> (PathBuf, Value) {
         let endpoints = self.root.path().join("state/lspctl/owners/endpoints");
         let [endpoint] = fs::read_dir(endpoints)
@@ -439,18 +471,29 @@ fn apply_against_a_stopped_owner_is_refused_and_writes_once_afterwards() {
     assert_eq!(fs::read(&source).unwrap(), b"fn newkspace() {}\n");
 }
 
+const MIB: usize = 1024 * 1024;
+const LOG_MESSAGE: &str =
+    r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":""#;
+
+/// The parameters of `test/large-message` for a message that holds 2 MiB after `start`.
+fn large_message(start: &str, end: &str, more: Value) -> Value {
+    let mut params = json!({"bytes": 2 * MIB, "start": start, "end": end});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    params
+}
+
 #[test]
-fn oversized_server_messages_fail_one_query_and_keep_the_owner() {
-    const MIB: usize = 1024 * 1024;
+fn oversized_answer_fails_its_query_and_keeps_the_owner() {
     let cases = [
-        (MIB, json!({"bytes": 2 * MIB})),
-        // The server answers the failed query after all, and nobody waits for that answer.
-        (MIB, json!({"bytes": 2 * MIB, "notification": true})),
+        (MIB, 2 * MIB),
         // The server may send it, but it does not fit the Owner's own answer to the client.
-        (128 * MIB, json!({"bytes": 64 * MIB})),
+        (128 * MIB, 64 * MIB),
     ];
     thread::scope(|scope| {
-        for (limit, params) in cases {
+        for (limit, bytes) in cases {
             scope.spawn(move || {
                 let fixture = Fixture::with_configuration(&format!(
                     "[protocol]\nmax_message_bytes = {limit}\n"
@@ -459,13 +502,13 @@ fn oversized_server_messages_fail_one_query_and_keep_the_owner() {
                 let before = success(fixture.spawn_text_query(&workspace));
 
                 let client = fixture
-                    .raw(&workspace, "test/large-message", &params)
+                    .raw(&workspace, "test/large-message", &json!({"bytes": bytes}))
                     .spawn()
                     .unwrap();
                 assert_eq!(
                     failure(client, SILENCE),
                     json!(["inbound_message_too_large", "uncertain", "unsafe"]),
-                    "{params}"
+                    "{bytes}"
                 );
 
                 let after = success(fixture.spawn_text_query(&workspace));
@@ -474,6 +517,104 @@ fn oversized_server_messages_fail_one_query_and_keep_the_owner() {
                     after["context"]["ownerGeneration"],
                     before["context"]["ownerGeneration"]
                 );
+            });
+        }
+    });
+}
+
+#[test]
+fn oversized_server_request_is_refused_and_its_query_goes_on() {
+    let fixture = Fixture::with_configuration("[protocol]\nmax_message_bytes = 1048576\n");
+    let workspace = fixture.workspace();
+    let params = large_message(
+        r#"{"jsonrpc":"2.0","id":"large","method":"workspace/applyEdit","params":{"label":""#,
+        r#""}}"#,
+        json!({"answered": true}),
+    );
+
+    let client = fixture.raw(&workspace, "test/large-message", &params);
+    let answer = success({ client }.spawn().unwrap());
+
+    assert_eq!(answer["result"]["id"], "large");
+    assert_eq!(answer["result"]["error"]["code"], -32603);
+    // A guarded rename has to learn that the server tried to edit.
+    let ledger = &answer["applyEditLedger"];
+    assert_eq!(ledger[0]["outcome"], "rejected", "{answer}");
+}
+
+#[test]
+fn edit_that_follows_an_oversized_log_message_stays_with_its_own_query() {
+    let fixture = Fixture::with_configuration("[protocol]\nmax_message_bytes = 1048576\n");
+    let workspace = fixture.workspace();
+    let source = workspace.join("main.rs");
+    let [marker, release] = ["marker", "release"].map(|name| fixture.root.path().join(name));
+    let params = large_message(
+        LOG_MESSAGE,
+        r#""}}"#,
+        json!({
+            "hold": "after", "marker": marker, "releaseMarker": release, "answered": true,
+            "uri": url::Url::from_file_path(&source).unwrap().as_str()
+        }),
+    );
+    let logging = fixture
+        .raw(&workspace, "test/large-message", &params)
+        .spawn()
+        .unwrap();
+    wait_until("the server sent its log message", || marker.exists());
+    let editing = fixture.spawn_editing_command();
+    fixture.wait_until_accepted("workspace/executeCommand");
+    fs::write(&release, "").unwrap();
+
+    success(editing);
+    assert_eq!(fs::read_to_string(&source).unwrap(), text_of("workspace"));
+    let logged = success(logging);
+    assert_eq!(
+        logged["result"]["result"]["failureReason"],
+        "preview_required"
+    );
+}
+
+#[test]
+fn oversized_message_of_unknown_effect_ends_the_owner() {
+    let cases = [
+        r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"any","value":{"kind":"end","message":""#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"diagnostics":[],"uri":{"a":""#,
+        r#"{"jsonrpc":"2.0","params":{"a":{"message":""#,
+    ];
+    thread::scope(|scope| {
+        for start in cases {
+            scope.spawn(move || {
+                let fixture =
+                    Fixture::with_configuration("[protocol]\nmax_message_bytes = 1048576\n");
+                let workspace = fixture.workspace();
+                let [marker, release] =
+                    ["marker", "release"].map(|name| fixture.root.path().join(name));
+                let params = large_message(
+                    start,
+                    r#""}}}"#,
+                    json!({"hold": "before", "marker": marker, "releaseMarker": release}),
+                );
+                let running = fixture
+                    .raw(&workspace, "test/large-message", &params)
+                    .spawn()
+                    .unwrap();
+                wait_until("the server has the request", || marker.exists());
+                let queued = fixture.spawn_editing_command();
+                fixture.wait_until_accepted("workspace/executeCommand");
+                fs::write(&release, "").unwrap();
+
+                assert_eq!(
+                    failure(running, SILENCE),
+                    json!(["protocol_failed", "uncertain", "unsafe"]),
+                    "{start}"
+                );
+                assert_eq!(
+                    failure(queued, SILENCE),
+                    json!(["owner_unavailable", "not_sent", "safe"]),
+                    "{start}"
+                );
+                assert_eq!(fixture.dispatched("workspace/executeCommand"), 0);
+                success(fixture.spawn_text_query(&workspace));
             });
         }
     });

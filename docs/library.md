@@ -37,7 +37,23 @@ Owner that is already running.
 | Owner of another build | refused with `owner_build_incompatible` and left running, because another client may be using it; after `lspctl session stop` the next query starts one of its own build. Two frontends share an Owner only when both are built from one lspctl commit |
 | Agent sessions | share one Owner: variables that name the calling agent or its terminal are not passed to the server. One that the server needs is declared in its `environment` table |
 | Many clients at once | wait their turn; a caller needs no reconnect loop. Each Workspace has one Owner for a server, also when many clients start it together |
-| Server message over `protocol.max_message_bytes` | fails the running query with `inbound_message_too_large` and leaves the Owner alive. The message is skipped unread, so one that was no answer fails the query too |
+| Server message over `protocol.max_message_bytes` | not read, but judged by its first 4 KiB, see below |
+
+### Server messages over the limit
+
+lspctl ends a query early only when nothing of it is left running in the server. Otherwise the next query would start
+beside it, and an edit the server sends late would be written with the permission given to the next one. So a message
+that is skipped may not simply fail the running query:
+
+| Skipped message | What follows |
+|---|---|
+| Answer to a query | the query fails with `inbound_message_too_large` |
+| Request of the server | the server gets an error (`-32603`) and the query goes on; an edit is listed as rejected in the ledger of the query |
+| `window/logMessage`, `window/showMessage`, `telemetry/event`, `$/logTrace` | dropped, and the query goes on |
+| Anything else, also when its first 4 KiB do not tell what it is, and any message during initialization | the state of the server is unknown: the Owner ends, the running query fails with `protocol_failed` (`uncertain`), waiting ones with `owner_unavailable` (`not_sent`) |
+
+The last row costs a restart of the server for a very large `$/progress` or `textDocument/publishDiagnostics`. Raise the
+limit for a server that sends them.
 
 ## Time limits and delivery
 

@@ -1,11 +1,14 @@
-use std::{io, num::NonZeroUsize, str};
+use std::{fmt, io, num::NonZeroUsize, str};
 
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 /// Maximum inbound LSP header size, including the final blank line.
 pub(crate) const JSON_RPC_HEADER_LIMIT_BYTES: usize = 8 * 1024;
+/// How much of a message over the body limit is kept to tell what it is.
+const OVERSIZED_HEAD_BYTES: u64 = 4 * 1024;
 /// Default maximum JSON-RPC body size in bytes.
 #[cfg(test)]
 const DEFAULT_JSON_RPC_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -23,6 +26,78 @@ pub(crate) struct JsonRpcFrame {
     pub(crate) message: Value,
     pub(crate) header: Vec<u8>,
     pub(crate) body: Vec<u8>,
+}
+
+/// What a message over the body limit is, as far as its first bytes tell.
+#[derive(Debug, PartialEq)]
+pub(crate) enum OversizedMessage {
+    Response {
+        id: Value,
+    },
+    Request {
+        id: Value,
+        method: String,
+    },
+    /// Or a request whose `id` comes after its parameters: only the method can settle it.
+    Notification {
+        method: String,
+    },
+    Unknown,
+}
+
+impl OversizedMessage {
+    fn from_head(head: &[u8]) -> Self {
+        let mut members = HeadMembers::default();
+        // Fails where the head ends, which leaves the members that came before.
+        let _ = serde_json::Deserializer::from_slice(head).deserialize_map(&mut members);
+        match (members.method, members.id) {
+            (Some(Value::String(method)), Some(id)) => Self::Request { id, method },
+            (Some(Value::String(method)), None) if members.params => Self::Notification { method },
+            (None, Some(id)) if members.outcome => Self::Response { id },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HeadMembers {
+    id: Option<Value>,
+    method: Option<Value>,
+    params: bool,
+    outcome: bool,
+}
+
+impl<'de> Visitor<'de> for &mut HeadMembers {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON-RPC message")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<(), A::Error> {
+        let mut next = members.next_key::<String>()?;
+        while let Some(name) = next {
+            match name.as_str() {
+                "id" | "method" => {
+                    let value = members.next_value()?;
+                    // Before the value is kept: a number that the head cuts short looks complete.
+                    next = members.next_key()?;
+                    if name == "id" {
+                        self.id = Some(value);
+                    } else {
+                        self.method = Some(value);
+                    }
+                    continue;
+                }
+                "params" => self.params = true,
+                "result" | "error" => self.outcome = true,
+                _ => {}
+            }
+            members.next_value::<IgnoredAny>()?;
+            next = members.next_key()?;
+        }
+        Ok(())
+    }
 }
 
 impl<R: AsyncRead + Unpin> JsonRpcFrameReader<R> {
@@ -66,10 +141,17 @@ impl<R: AsyncRead + Unpin> JsonRpcFrameReader<R> {
         };
         let content_length = parse_content_length(&header)?;
         if content_length > self.max_body_bytes.get() {
-            self.refused_bytes = content_length;
+            let mut head = Vec::new();
+            (&mut self.input)
+                .take(OVERSIZED_HEAD_BYTES.min(content_length as u64))
+                .read_to_end(&mut head)
+                .await
+                .map_err(JsonRpcTransportError::ReadBody)?;
+            self.refused_bytes = content_length - head.len();
             return Err(JsonRpcTransportError::InboundBodyTooLarge {
                 declared_size: content_length,
                 limit: self.max_body_bytes.get(),
+                message: OversizedMessage::from_head(&head),
             });
         }
 
@@ -275,7 +357,11 @@ pub(crate) enum JsonRpcTransportError {
     #[error("JSON-RPC Content-Type header is duplicated")]
     DuplicateContentType,
     #[error("JSON-RPC inbound body declared {declared_size} bytes, over the {limit}-byte limit")]
-    InboundBodyTooLarge { declared_size: usize, limit: usize },
+    InboundBodyTooLarge {
+        declared_size: usize,
+        limit: usize,
+        message: OversizedMessage,
+    },
     #[error("JSON-RPC body read failed")]
     ReadBody(#[source] io::Error),
     #[error("JSON-RPC body is not UTF-8")]
@@ -429,10 +515,56 @@ mod tests {
             reader.read_json_rpc_frame().await,
             Err(JsonRpcTransportError::InboundBodyTooLarge {
                 declared_size: 65,
-                limit: 64
+                limit: 64,
+                message: OversizedMessage::Unknown
             })
         ));
         assert_eq!(reader.read_json_rpc_frame().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn oversized_message_is_known_by_its_first_members() {
+        use OversizedMessage::{Notification, Request, Response, Unknown};
+        let method = || "m".to_owned();
+        let cut_id = format!(r#"{{"method":"m",{}"id":1234,"params":""#, " ".repeat(4075));
+        assert!(cut_id[..4096].ends_with(":12"));
+        let cases = [
+            (r#"{"id":7,"result":""#, Response { id: json!(7) }),
+            (r#"{"id":7,"error":{"message":""#, Response { id: json!(7) }),
+            (
+                r#"{"method":"m","id":"a","params":[""#,
+                Request {
+                    id: json!("a"),
+                    method: method(),
+                },
+            ),
+            // The `id` of the parameters is not the one of the message.
+            (
+                r#"{"method":"m","params":{"id":7,"text":""#,
+                Notification { method: method() },
+            ),
+            (r#"{"id":7,"other":""#, Unknown),
+            (r#"{"method":"m","other":""#, Unknown),
+            (r#"{"result":""#, Unknown),
+            (r#"[{"id":7,"result":""#, Unknown),
+            (&cut_id, Unknown),
+        ];
+        for (start, expected) in cases {
+            let body = format!("{start}{}", "x".repeat(8192));
+            let next = b"Content-Length: 2\r\n\r\n{}";
+            let header = format!("Content-Length: {}\r\n\r\n", body.len());
+            let stream = [header.as_bytes(), body.as_bytes(), next].concat();
+            let mut reader = JsonRpcFrameReader::with_body_limit(
+                stream.as_slice(),
+                NonZeroUsize::new(64).unwrap(),
+            );
+            let refused = reader.read_json_rpc_frame().await;
+            let Err(JsonRpcTransportError::InboundBodyTooLarge { message, .. }) = refused else {
+                panic!("{start} was not refused for its size");
+            };
+            assert_eq!(message, expected, "{start}");
+            assert_eq!(reader.read_json_rpc_frame().await.unwrap(), Some(json!({})));
+        }
     }
 
     #[tokio::test(start_paused = true)]

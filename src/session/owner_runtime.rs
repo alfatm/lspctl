@@ -32,6 +32,7 @@ use super::{
     },
     json_rpc_transport::{
         JsonRpcFrame, JsonRpcFrameReader, JsonRpcFrameWriter, JsonRpcTransportError,
+        OversizedMessage,
     },
     owner_protocol::{
         AuthenticatedOwnerRequest, OWNER_PROTOCOL_VERSION, OWNER_QUEUE_LIMIT, OwnerDocumentInput,
@@ -51,6 +52,13 @@ const TRACE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 const SERVER_STDERR_TAIL_BYTES: usize = 64 * 1024;
 const OWNER_RESPONSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVER_REQUEST_LIMIT: usize = 64;
+/// Notifications that carry no state lspctl keeps, so that one of them can be lost.
+const STATELESS_NOTIFICATIONS: [&str; 4] = [
+    "window/logMessage",
+    "window/showMessage",
+    "telemetry/event",
+    "$/logTrace",
+];
 const OWNER_LOCK_PATIENCE: Duration = Duration::from_secs(1);
 const OWNER_HANDSHAKE_LIMIT: usize = 4;
 const OWNER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -160,7 +168,7 @@ impl ServerRequestQueue {
                 None,
             )));
         };
-        if self.pending.contains_key(&key) || self.processing.contains(&key) {
+        if self.is_active(&key) {
             return Err("The server reused an active request identifier".to_owned());
         }
         if self.pending.len() + self.processing.len() >= SERVER_REQUEST_LIMIT {
@@ -177,6 +185,10 @@ impl ServerRequestQueue {
         self.pending
             .insert(key, PendingServerRequest { sequence, message });
         Ok(ServerRequestEnqueue::Queued)
+    }
+
+    fn is_active(&self, key: &ServerRequestId) -> bool {
+        self.pending.contains_key(key) || self.processing.contains(key)
     }
 
     fn has_pending(&self) -> bool {
@@ -225,10 +237,10 @@ struct ReaderQuiescenceRequest {
 
 enum ServerFrame {
     Message(JsonRpcFrame),
-    /// Its body was skipped, so nobody knows what it was.
     TooLarge {
         declared_size: usize,
         limit: usize,
+        message: OversizedMessage,
     },
 }
 
@@ -245,8 +257,6 @@ struct LspRuntime {
     stderr_closed: bool,
     stderr_tail: Arc<Mutex<String>>,
     next_request_id: i64,
-    /// Requests that have failed for their caller and may still be answered.
-    given_up: BTreeSet<i64>,
     negotiated: NegotiatedCapabilities,
     diagnostics: DiagnosticCache,
     documents: DocumentStore,
@@ -706,7 +716,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
     fail_queued_requests(
         &bootstrap.owner_generation,
         &mut requests_rx,
-        request_cancelled("owner_stopped"),
+        owner_draining_failure(&bootstrap.session_identity),
     )
     .await;
     retire_owner_endpoint(&bootstrap.endpoint_path, &mut owner_lock);
@@ -787,7 +797,6 @@ impl LspRuntime {
             stderr_closed: false,
             stderr_tail,
             next_request_id: 1,
-            given_up: BTreeSet::new(),
             negotiated: placeholder,
             diagnostics: DiagnosticCache::new(
                 settings.max_diagnostic_snapshots,
@@ -862,7 +871,12 @@ impl LspRuntime {
                                 Err(JsonRpcTransportError::InboundBodyTooLarge {
                                     declared_size,
                                     limit,
-                                }) => Ok(Some(ServerFrame::TooLarge { declared_size, limit })),
+                                    message,
+                                }) => Ok(Some(ServerFrame::TooLarge {
+                                    declared_size,
+                                    limit,
+                                    message,
+                                })),
                                 frame => frame
                                     .map(|frame| frame.map(ServerFrame::Message))
                                     .map_err(|error| error.to_string()),
@@ -950,10 +964,11 @@ impl LspRuntime {
                         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Server exited during initialization"))?;
                     let frame = match frame {
                         ServerFrame::Message(frame) => frame,
-                        ServerFrame::TooLarge { declared_size, limit } => {
+                        ServerFrame::TooLarge { declared_size, limit, message } => {
                             return Err(io::Error::other(JsonRpcTransportError::InboundBodyTooLarge {
                                 declared_size,
                                 limit,
+                                message,
                             }));
                         }
                     };
@@ -1130,17 +1145,17 @@ impl LspRuntime {
             ServerFrame::TooLarge {
                 declared_size,
                 limit,
+                message,
             } => {
                 self.log.push(
                     "protocol_violation",
                     "error",
-                    format!("Skipped a server message of {declared_size} bytes"),
+                    format!("Skipped a server message of {declared_size} bytes: {message:?}"),
                 );
-                // The message may have been the answer, and then no other one comes.
-                self.given_up.extend(active.keys());
                 let failure = inbound_message_too_large(declared_size, limit);
-                fail_active_queries(owner_generation, active, failure).await;
-                return Ok(());
+                return self
+                    .handle_oversized_message(owner_generation, message, failure, active, deadline)
+                    .await;
             }
         };
         for query in active.values_mut() {
@@ -1158,10 +1173,6 @@ impl LspRuntime {
             let id = message.get("id").and_then(Value::as_i64).ok_or_else(|| {
                 "The server returned a response with a non-integer identifier".to_owned()
             })?;
-            let given_up = self.given_up.remove(&id);
-            if given_up {
-                return Ok(());
-            }
             let Some(mut query) = active.remove(&id) else {
                 return Err(
                     "The server returned an unknown or duplicate response identifier".to_owned(),
@@ -1303,6 +1314,75 @@ impl LspRuntime {
             return Ok(());
         }
         Err("Malformed JSON-RPC routing".to_owned())
+    }
+
+    /// Goes on only where the message is known to leave no state behind. Failing a query that was not
+    /// answered instead would let the next one start while the server still works, and edits, for the
+    /// failed one.
+    async fn handle_oversized_message(
+        &mut self,
+        owner_generation: &str,
+        message: OversizedMessage,
+        failure: Value,
+        active: &mut BTreeMap<i64, ActiveQuery>,
+        deadline: TokioInstant,
+    ) -> Result<(), String> {
+        match message {
+            OversizedMessage::Response { id } => {
+                let query = id.as_i64().and_then(|id| active.remove_entry(&id));
+                let Some((id, mut query)) = query else {
+                    return Err(
+                        "The server answered an unknown request with a message over the byte limit"
+                            .to_owned(),
+                    );
+                };
+                let failure = query
+                    .cancellation
+                    .take()
+                    .map_or(failure, |cancellation| cancellation.failure);
+                let mut answered = BTreeMap::from([(id, query)]);
+                fail_active_queries(owner_generation, &mut answered, failure).await;
+                Ok(())
+            }
+            OversizedMessage::Request { id, method } => {
+                let reusable = ServerRequestId::from_value(&id)
+                    .is_some_and(|key| !self.server_requests.is_active(&key));
+                if !reusable {
+                    return Err("The server sent a request over the byte limit with an invalid or active identifier".to_owned());
+                }
+                if method == "workspace/applyEdit" {
+                    let candidate = (active.len() == 1)
+                        .then(|| active.values_mut().next())
+                        .flatten();
+                    if let Some(query) = candidate {
+                        query.apply_edit_ledger.push(json!({
+                            "ordinal": query.apply_edit_ledger.len(),
+                            "label": Value::Null,
+                            "applied": false,
+                            "outcome": "rejected",
+                            "failureReason": "inbound_message_too_large"
+                        }));
+                    }
+                }
+                let response = json_rpc_error(
+                    id,
+                    -32603,
+                    "The request exceeds the client's message limit",
+                    Some(failure["data"].clone()),
+                );
+                self.write_server_response(&response, active, deadline)
+                    .await
+            }
+            OversizedMessage::Notification { method }
+                if STATELESS_NOTIFICATIONS.contains(&method.as_str()) =>
+            {
+                Ok(())
+            }
+            OversizedMessage::Notification { .. } | OversizedMessage::Unknown => Err(
+                "The server sent a message over the byte limit that may have changed its state"
+                    .to_owned(),
+            ),
+        }
     }
 
     async fn queue_server_request(
