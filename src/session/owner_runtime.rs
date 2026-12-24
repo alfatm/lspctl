@@ -50,6 +50,7 @@ const TRACE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 const SERVER_STDERR_TAIL_BYTES: usize = 64 * 1024;
 const OWNER_RESPONSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVER_REQUEST_LIMIT: usize = 64;
+const OWNER_LOCK_PATIENCE: Duration = Duration::from_secs(1);
 const OWNER_HANDSHAKE_LIMIT: usize = 4;
 const OWNER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -2890,7 +2891,14 @@ fn acquire_owner_lock(path: &Path) -> io::Result<std::fs::File> {
         .write(true)
         .open(path)?;
     crate::state_permissions::restrict_file(path)?;
-    file.try_lock()?;
+    // A client that checks whether an Owner lives holds the lock for a moment.
+    let deadline = Instant::now() + OWNER_LOCK_PATIENCE;
+    let mut lock = file.try_lock();
+    while matches!(lock, Err(fs::TryLockError::WouldBlock)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        lock = file.try_lock();
+    }
+    lock?;
     Ok(file)
 }
 
@@ -3473,6 +3481,19 @@ mod tests {
         })
         .await
         .expect("authenticated Query test watchdog");
+    }
+
+    #[test]
+    fn owner_lock_outlasts_a_client_that_checks_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let path = root.path().join("owner.lock");
+        let check = acquire_owner_lock(&path).unwrap();
+        std::thread::scope(|scope| {
+            let owner = scope.spawn(|| acquire_owner_lock(&path));
+            std::thread::sleep(Duration::from_millis(50));
+            drop(check);
+            assert!(owner.join().unwrap().is_ok());
+        });
     }
 
     #[test]

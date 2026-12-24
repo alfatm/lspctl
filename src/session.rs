@@ -958,9 +958,7 @@ async fn live_endpoints() -> Result<Vec<OwnerEndpoint>, ContractFailure> {
             continue;
         };
         let Some(endpoint) = read_endpoint(&path) else {
-            if owner_lock_is_free(&paths.owner_lock_path(identity)) {
-                let _ = fs::remove_file(path);
-            }
+            remove_dead_endpoint(&path, &paths.owner_lock_path(identity));
             continue;
         };
         if endpoint.session_identity != identity {
@@ -968,8 +966,8 @@ async fn live_endpoints() -> Result<Vec<OwnerEndpoint>, ContractFailure> {
         }
         if probe_endpoint(&endpoint).await.is_ok() {
             endpoints.push(endpoint);
-        } else if owner_lock_is_free(&paths.owner_lock_path(&endpoint.session_identity)) {
-            let _ = fs::remove_file(path);
+        } else {
+            remove_dead_endpoint(&path, &paths.owner_lock_path(identity));
         }
     }
     Ok(endpoints)
@@ -1341,19 +1339,29 @@ fn acquire_startup_lock(path: &Path, timeout: Duration) -> Result<std::fs::File,
 }
 
 fn owner_lock_is_free(path: &Path) -> bool {
-    let Ok(file) = OpenOptions::new()
+    take_free_owner_lock(path).is_some()
+}
+
+fn take_free_owner_lock(path: &Path) -> Option<std::fs::File> {
+    let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)
-    else {
-        return false;
-    };
-    if crate::state_permissions::restrict_file(path).is_err() {
-        return false;
+        .ok()?;
+    crate::state_permissions::restrict_file(path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Holds the lock while it deletes: an Owner that started in between would lose its endpoint, and
+/// nobody could reach it or start another.
+fn remove_dead_endpoint(endpoint_path: &Path, owner_lock_path: &Path) {
+    let owner_lock = take_free_owner_lock(owner_lock_path);
+    if owner_lock.is_some() {
+        let _ = fs::remove_file(endpoint_path);
     }
-    file.try_lock().is_ok()
 }
 
 fn write_private_json(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {

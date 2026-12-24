@@ -164,3 +164,30 @@ fn clients_arriving_together_are_all_answered_by_one_owner() {
     assert_eq!(fixture.owners().len(), 1);
     assert_eq!(fixture.servers().len(), 1);
 }
+
+#[test]
+fn cold_worktrees_are_answered_by_their_own_owners() {
+    let fixture = Fixture::new();
+    let names = (0..CLIENTS)
+        .map(|index| format!("worktree_{index}"))
+        .collect::<Vec<_>>();
+    let worktrees = names
+        .iter()
+        .map(|name| fixture.worktree(name))
+        .collect::<Vec<_>>();
+
+    let clients = worktrees
+        .iter()
+        .map(|worktree| fixture.spawn_text_query(worktree))
+        .collect::<Vec<_>>();
+    let mut generations = BTreeSet::new();
+    for (name, client) in names.iter().zip(clients) {
+        let answer = success(client);
+        assert_eq!(answer["result"], json!(text_of(name)));
+        generations.insert(answer["context"]["ownerGeneration"].to_string());
+    }
+
+    assert_eq!(generations.len(), CLIENTS);
+    assert_eq!(fixture.owners().len(), CLIENTS);
+    assert_eq!(fixture.servers().len(), CLIENTS);
+}
