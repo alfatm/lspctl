@@ -421,6 +421,8 @@ fn owner_reuses_session_across_transient_agent_environment_changes() {
             ("PWD", "/first/caller"),
             ("SHLVL", "1"),
             ("__MISE_SESSION", "first-shell-session"),
+            ("CLAUDE_CODE_SESSION_ID", "first-session"),
+            ("T3CODE_THREAD_ID", "first-thread"),
         ],
     );
     let second = fixture.command_with_environment(
@@ -431,6 +433,8 @@ fn owner_reuses_session_across_transient_agent_environment_changes() {
             ("PWD", "/second/caller"),
             ("SHLVL", "2"),
             ("__MISE_SESSION", "second-shell-session"),
+            ("CLAUDE_CODE_SESSION_ID", "second-session"),
+            ("T3CODE_THREAD_ID", "second-thread"),
         ],
     );
 
@@ -443,7 +447,7 @@ fn owner_reuses_session_across_transient_agent_environment_changes() {
         &query,
         &[
             ("PI_SESSION_ID", "third-session"),
-            ("RUSTUP_TOOLCHAIN", "different-toolchain"),
+            ("RUSTFLAGS", "--cfg different"),
         ],
     );
     assert_ne!(
