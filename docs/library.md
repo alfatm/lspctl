@@ -29,7 +29,43 @@ Owner that is already running.
 |---|---|
 | Relative file | resolved against the Workspace, not the current directory |
 | Threads | calls block; do not make them inside an async runtime |
-| Edits | an existing Preview can be shown, applied or discarded; the library does not create one |
+| Edits | `preview_edit` and `rename` create a guarded Preview; `apply` writes it |
+
+## Guarded edits
+
+A language server may edit files it was never shown in this session. Such an edit carries no version, and lspctl hashes
+the file only after the server computed the edit: a file changed in between gets the coordinates of its old text and the
+digest of its new one, and the Preview looks valid. The caller knows which bytes it has read, so it passes them as
+`ExpectedTarget`s (path and `sha256:` digest), and lspctl refuses a plan that touches anything else. The proof is kept
+in the Preview record, so the caller stores nothing.
+
+The cost is that a caller must name every file in advance. An incomplete list is refused, never extended: the refusal
+names the missing files, to be read and passed next time.
+
+| Subject | Behaviour |
+|---|---|
+| Expected targets | at least one; one the edit does not touch is fine, one that no longer exists is refused |
+| Create, rename, delete of a file | refused, even on expected files |
+| `rename` | shows every expected file to the server first; its own file must be one of them, and the server must accept Document contents |
+| `preview_edit` | needs the `Evidence` of the query its ranges come from, while the Owner that answered is alive |
+| Edit that changes nothing | `None`, and no Preview |
+| Record | `source.guard` holds the Owner generation and the expected targets the plan touches |
+| `apply` | refuses when a file, the plan or the Owner generation is no longer the recorded one; starts no Owner |
+| Repeated `apply` | returns the first Receipt and writes nothing |
+| `lspctl apply` | accepts guarded Previews with the same checks, and unguarded ones as before |
+
+An Owner that stopped, even from idleness, ends its guarded Previews: make a new one.
+
+| Refusal | Meaning | Retry |
+|---|---|---|
+| `unexpected_target` | `data.unexpected`: files not in the list; `data.changed`: files in another state; `data.unsupported`: file operations | after change |
+| `proposal_stale` | the evidence is of another Workspace or server (`server_declaration`), or of an Owner that is gone (`owner_generation`) | after change |
+| `preview_stale` | the same at `apply`, or a file changed after the Preview | after change |
+| `preview_unguarded` | `apply` or `preview_discard` of a Preview made without expected targets | never |
+| `preview_foreign`, `receipt_foreign` | the record belongs to another Workspace | never |
+
+The guard protects against files that change and servers that edit too much. It is no protection against a program that
+can rewrite lspctl's own state directory: such a program can write the source files directly.
 
 ## No stability promise
 

@@ -365,16 +365,24 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     .pointer("/params/newName")
                     .and_then(Value::as_str)
                     .unwrap_or("renamed");
+                let edits = json!([{
+                    "range": {
+                        "start": {"line": 0, "character": 3},
+                        "end": {"line": 0, "character": 6}
+                    },
+                    "newText": new_name
+                }]);
+                let mut changes = json!({(uri): edits});
+                if let Some(also) = env::args()
+                    .find_map(|argument| argument.strip_prefix("--rename-also=").map(str::to_owned))
+                {
+                    let also = workspace_uri.as_ref().unwrap().join(&also).unwrap();
+                    changes[also.as_str()] = edits;
+                }
                 if result(
                     &mut output,
                     &message,
-                    json!({"changes": {(uri): [{
-                        "range": {
-                            "start": {"line": 0, "character": 3},
-                            "end": {"line": 0, "character": 6}
-                        },
-                        "newText": new_name
-                    }]}}),
+                    json!({"changes": changes}),
                     scenario,
                 )
                 .is_err()

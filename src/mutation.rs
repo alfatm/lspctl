@@ -1,6 +1,7 @@
 #![allow(clippy::result_large_err)]
 
 mod application;
+mod guard;
 mod planner;
 mod state;
 
@@ -16,6 +17,7 @@ use similar::TextDiff;
 use url::Url;
 
 use crate::{
+    api::Evidence,
     canonical_value::digest_canonical_value,
     cli::ParsedInvocation,
     configuration::{
@@ -31,6 +33,9 @@ use application::{
     ApplicationContext, apply_preview, lock_workspace, preview_manifest_mismatches,
     reconcile_recovery_status, recover_accept_current, recover_rollback,
 };
+pub use guard::ExpectedTarget;
+pub(crate) use guard::{ExpectedDigests, GuardRequest, missing_targets, require_observed};
+use guard::{PreviewGuard, preview_unguarded};
 use planner::{
     CanonicalOperation, DocumentVersionPrecondition, PlannedWorkspaceEdit, WorkspaceEditPlanner,
 };
@@ -94,25 +99,12 @@ fn preview_create(invocation: &ParsedInvocation) -> Result<Value, ContractFailur
     let selected = select_named_server(&configuration, &server_name, invocation)?;
     let authorized = authorize_server(&configuration, selected)?;
     if authorized.session_identity != supplied_session_identity {
-        return Err(ContractFailure {
-            exit_code: 6,
-            category: "mutation",
-            code: "proposal_stale",
-            message:
-                "The supplied Session Identity does not match the effective authorized server."
-                    .to_owned(),
-            stage: "validate_mutation",
-            delivery: "not_applicable",
-            retry: "after_change",
-            data: json!({
-                "proposal": edit,
-                "reasons": [{
-                    "code": "server_declaration",
-                    "message": "The effective Session Identity changed."
-                }],
-                "preconditions": []
-            }),
-        });
+        return Err(proposal_stale(
+            &edit,
+            "The supplied Session Identity does not match the effective authorized server.",
+            "server_declaration",
+            "The effective Session Identity changed.",
+        ));
     }
 
     let preview = persist_preview(
@@ -123,6 +115,7 @@ fn preview_create(invocation: &ParsedInvocation) -> Result<Value, ContractFailur
         edit,
         command,
         &BTreeMap::new(),
+        None,
     )?;
     if preview.is_null() {
         return Ok(json!({
@@ -142,12 +135,174 @@ fn preview_create(invocation: &ParsedInvocation) -> Result<Value, ContractFailur
     }))
 }
 
+/// Previews a caller-built Workspace Edit whose ranges come from the Query behind `evidence`.
+pub(crate) fn create_guarded_preview(
+    invocation: &ParsedInvocation,
+    edit: &Value,
+    evidence: &Evidence,
+    expected: &ExpectedDigests,
+) -> Result<Value, ContractFailure> {
+    let workspace = invocation.option_path("--workspace").unwrap();
+    let configuration =
+        load_configuration(&workspace, invocation.has_option("--ignore-project-config"))?;
+    let server_matches = invocation
+        .option_string("--server")
+        .is_none_or(|server| server == evidence.server);
+    if configuration.workspace_uri != evidence.workspace_uri || !server_matches {
+        return Err(proposal_stale(
+            edit,
+            "The evidence does not belong to the selected Workspace and server.",
+            "server_declaration",
+            "The evidence names another Workspace or server.",
+        ));
+    }
+    let selected = select_named_server(&configuration, &evidence.server, invocation)?;
+    let authorized = authorize_server(&configuration, selected)?;
+    if authorized.session_identity != evidence.session_identity {
+        return Err(proposal_stale(
+            edit,
+            "The Session Identity of the evidence does not match the effective authorized server.",
+            "server_declaration",
+            "The effective Session Identity changed.",
+        ));
+    }
+    let live_generation = crate::session::live_owner_generation(&authorized.session_identity)?;
+    if live_generation.as_ref() != Some(&evidence.owner_generation) {
+        return Err(proposal_stale(
+            edit,
+            "The Owner that produced the evidence is not alive.",
+            "owner_generation",
+            "The Owner generation changed.",
+        ));
+    }
+    let document_version_preconditions = evidence
+        .documents
+        .iter()
+        .map(|document| {
+            (
+                document.uri.clone(),
+                DocumentVersionPrecondition {
+                    version: document.version,
+                    digest: document.digest.clone(),
+                },
+            )
+        })
+        .collect();
+    persist_preview(
+        &configuration,
+        &authorized,
+        evidence.position_encoding,
+        json!({"kind": "workspace_edit"}),
+        edit.clone(),
+        None,
+        &document_version_preconditions,
+        Some(GuardRequest {
+            owner_generation: &evidence.owner_generation,
+            expected,
+        }),
+    )
+}
+
+fn proposal_stale(
+    edit: &Value,
+    message: &str,
+    reason_code: &str,
+    reason_message: &str,
+) -> ContractFailure {
+    ContractFailure {
+        exit_code: 6,
+        category: "mutation",
+        code: "proposal_stale",
+        message: message.to_owned(),
+        stage: "validate_mutation",
+        delivery: "not_applicable",
+        retry: "after_change",
+        data: json!({
+            "proposal": edit,
+            "reasons": [{"code": reason_code, "message": reason_message}],
+            "preconditions": []
+        }),
+    }
+}
+
+/// Refuses a record that an embedding Backend must not act on. `id` must be validated.
+pub(crate) fn require_own_record(
+    command: &[&str],
+    id: &str,
+    workspace_uri: &str,
+) -> Result<(), ContractFailure> {
+    let store = MutationStateStore::open()?;
+    if command == ["receipt", "show"] {
+        let stored = store.read_receipt(id)?;
+        return require_workspace(
+            "receipt_foreign",
+            json!({"receiptId": id}),
+            &stored.receipt.workspace_uri,
+            workspace_uri,
+        );
+    }
+    let foreign_data = json!({"previewId": id});
+    let stored = match store.read_preview(id) {
+        Ok(stored) => stored,
+        Err(failure) => {
+            // The Receipt is written before its Preview is removed, so this order misses neither.
+            let applied = if command == ["apply"] && failure.code == "preview_unknown" {
+                store.already_applied(id)?
+            } else {
+                None
+            };
+            let receipt = applied.ok_or(failure)?;
+            return require_workspace(
+                "preview_foreign",
+                foreign_data,
+                &receipt.receipt.workspace_uri,
+                workspace_uri,
+            );
+        }
+    };
+    require_workspace(
+        "preview_foreign",
+        foreign_data,
+        &stored.preview.workspace_uri,
+        workspace_uri,
+    )?;
+    if command == ["preview", "show"] {
+        return Ok(());
+    }
+    PreviewGuard::recorded(id, &stored.preview.source)?
+        .map(|_| ())
+        .ok_or_else(|| preview_unguarded(id))
+}
+
+fn require_workspace(
+    code: &'static str,
+    mut data: Value,
+    recorded: &str,
+    selected: &str,
+) -> Result<(), ContractFailure> {
+    if recorded == selected {
+        return Ok(());
+    }
+    data["workspaceUri"] = json!(recorded);
+    Err(ContractFailure {
+        exit_code: 6,
+        category: "mutation",
+        code,
+        message: "The record belongs to another Workspace.".to_owned(),
+        stage: "validate_mutation",
+        delivery: "not_applicable",
+        retry: "never",
+        data,
+    })
+}
+
 /// Validates and persists the Workspace Edit produced by a live Query.
 pub(crate) fn create_query_preview(
     configuration: &LoadedConfiguration,
     authorized: &AuthorizedServer,
     position_encoding: PositionEncoding,
     proposal: PreviewProposal,
+    guard: Option<GuardRequest<'_>>,
 ) -> Result<Value, ContractFailure> {
     let document_version_preconditions =
         synchronized_document_version_preconditions(&proposal.context);
@@ -168,6 +323,7 @@ pub(crate) fn create_query_preview(
         proposal.edit,
         proposal.command_payload,
         &document_version_preconditions,
+        guard,
     )
 }
 
@@ -413,14 +569,16 @@ pub(crate) fn create_callback_preview(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_preview(
     configuration: &LoadedConfiguration,
     authorized: &AuthorizedServer,
     position_encoding: PositionEncoding,
-    source: Value,
+    mut source: Value,
     edit: Value,
     command: Option<Value>,
     document_version_preconditions: &BTreeMap<String, DocumentVersionPrecondition>,
+    guard: Option<GuardRequest<'_>>,
 ) -> Result<Value, ContractFailure> {
     let planner = WorkspaceEditPlanner::open(
         &configuration.workspace,
@@ -432,6 +590,10 @@ fn persist_preview(
     let planned = planner
         .plan_workspace_edit_with_document_preconditions(&edit, document_version_preconditions)
         .map_err(|problems| invalid_workspace_edit(&edit, problems))?;
+    if let Some(request) = guard {
+        let guard = PreviewGuard::for_plan(request, &planned.plan)?;
+        source["guard"] = json!(guard);
+    }
     if planned.plan.operations.is_empty() {
         return Ok(Value::Null);
     }
@@ -935,6 +1097,16 @@ fn reauthorize_preview(
             "expectedDigest": stored.authorization_digest,
             "actualDigest": digest
         }));
+    }
+    let guard = PreviewGuard::recorded(&stored.preview.preview_id, &stored.preview.source)?;
+    if let Some(guard) = guard {
+        guard.verify_recorded_plan(&stored.preview.plan)?;
+        let live_generation = crate::session::live_owner_generation(&authorized.session_identity)?;
+        if live_generation.as_ref() != Some(&guard.owner_generation) {
+            reasons.push(
+                json!({"code": "owner_generation", "message": "The Owner generation changed."}),
+            );
+        }
     }
     let recovery_digest = current_recovery_manifest(store, &stored.preview.workspace_uri)?;
     if recovery_digest != stored.recovery_manifest_digest {

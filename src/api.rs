@@ -11,15 +11,18 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-pub use crate::workspace::PositionEncoding;
 use crate::{
     cli::{ParsedInvocation, is_prefixed_hex},
     contract::{ContractFailure, INPUT_ERROR_EXIT_CODE, INTERNAL_ERROR_EXIT_CODE},
-    mutation::dispatch_mutation_command,
+    mutation::{
+        ExpectedDigests, create_guarded_preview, dispatch_mutation_command, missing_targets,
+        require_own_record,
+    },
     query::QueryExecutionFailure,
-    session::{dispatch_owner_query_command, dispatch_session_command},
+    session::{dispatch_guarded_rename, dispatch_owner_query_command, dispatch_session_command},
     workspace::workspace_from_path,
 };
+pub use crate::{mutation::ExpectedTarget, workspace::PositionEncoding};
 
 /// A classified failure, with the same fields as the `error` object of the command line.
 #[derive(Debug, Clone)]
@@ -293,6 +296,9 @@ impl Backend {
                 prefixes.join(" or ")
             )));
         }
+        if let Some((id, _)) = id {
+            require_own_record(command, id, &self.workspace_uri)?;
+        }
         let invocation = self.invocation(command, vec![], id.map(|(id, _)| id));
         let envelope = dispatch_mutation_command(&invocation)?;
         Ok(envelope)
@@ -323,6 +329,75 @@ impl Backend {
                 .collect::<BTreeMap<_, _>>(),
             positionals: positional.into_iter().map(OsString::from).collect(),
         }
+    }
+
+    /// Plans a caller-built WorkspaceEdit. `evidence` is that of the query the edit's ranges come
+    /// from. `None`: the edit changes nothing.
+    pub fn preview_edit(
+        &self,
+        edit: &Value,
+        evidence: &Evidence,
+        expected: &[ExpectedTarget],
+    ) -> Result<Option<Value>, Failure> {
+        let expected = self.expected_digests(expected)?;
+        let invocation = self.invocation(&["preview", "create"], vec![], None);
+        let preview = create_guarded_preview(&invocation, edit, evidence, &expected)?;
+        Ok((!preview.is_null()).then_some(preview))
+    }
+
+    /// `textDocument/rename`, with every expected target synchronised before the request.
+    pub fn rename(
+        &self,
+        file: &Path,
+        at: SourcePosition,
+        new_name: &str,
+        expected: &[ExpectedTarget],
+    ) -> Result<Option<Value>, Failure> {
+        let expected = self.expected_digests(expected)?;
+        let target = dunce::canonicalize(self.workspace.join(file));
+        if !target.is_ok_and(|target| expected.contains_key(&target)) {
+            return Err(input_failure(
+                "The file of the rename must be one of the expected targets.",
+            ));
+        }
+        let mut options = self.position_options(file, at);
+        options.push(("--new-name", new_name.into()));
+        let invocation = self.invocation(&["rename"], options, None);
+        let envelope = dispatch_guarded_rename(&invocation, &expected)?;
+        let preview = take_result(envelope)?;
+        Ok((!preview.is_null()).then_some(preview))
+    }
+
+    fn expected_digests(&self, targets: &[ExpectedTarget]) -> Result<ExpectedDigests, Failure> {
+        if targets.is_empty() {
+            return Err(input_failure("At least one expected target is required."));
+        }
+        let mut expected = ExpectedDigests::new();
+        let mut missing = Vec::new();
+        for target in targets {
+            if !is_prefixed_hex(&target.digest, "sha256:", 64) {
+                return Err(input_failure(
+                    "An expected digest must be sha256: followed by 64 lowercase hex digits.",
+                ));
+            }
+            let Ok(path) = dunce::canonicalize(self.workspace.join(&target.path)) else {
+                missing.push(target);
+                continue;
+            };
+            if path.to_str().is_none() {
+                return Err(input_failure("An expected path must be valid UTF-8."));
+            }
+            let earlier = expected.insert(path, target.digest.clone());
+            if earlier.is_some_and(|earlier| earlier != target.digest) {
+                return Err(input_failure(
+                    "One expected path is given with two different digests.",
+                ));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(missing_targets(&missing).into());
+        }
+        Ok(expected)
     }
 }
 

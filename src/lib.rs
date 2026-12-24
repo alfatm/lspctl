@@ -15,7 +15,7 @@ mod workspace;
 use std::{ffi::OsString, process::ExitCode, sync::atomic::Ordering};
 
 pub use api::{
-    Backend, BuildInfo, DiagnosticState, DocumentEvidence, Evidence, Failure, Page,
+    Backend, BuildInfo, DiagnosticState, DocumentEvidence, Evidence, ExpectedTarget, Failure, Page,
     PositionEncoding, QueryResult, SourcePosition, build_info,
 };
 pub use cli::run_cli;

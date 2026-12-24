@@ -1,10 +1,15 @@
 //! The smallest program that embeds lspctl: `embedded [--unregistered] WORKSPACE FILE`.
+//!
+//! `embedded --call WORKSPACE REQUEST` makes the one guarded or record call the JSON names.
 
 #![allow(clippy::result_large_err)]
 
-use std::{env, path::Path, process::ExitCode};
+use std::{env, ffi::OsString, path::Path, process::ExitCode};
 
-use serde_json::json;
+use lspctl::{
+    Backend, DocumentEvidence, Evidence, ExpectedTarget, Failure, PositionEncoding, SourcePosition,
+};
+use serde_json::{Value, json};
 
 fn main() -> ExitCode {
     let mut arguments = env::args_os().collect::<Vec<_>>();
@@ -16,33 +21,130 @@ fn main() -> ExitCode {
     } else if let Some(code) = lspctl::owner_entrypoint(&arguments) {
         return code;
     }
-    let [_, workspace, file] = arguments.as_slice() else {
-        eprintln!("usage: embedded [--unregistered] WORKSPACE FILE");
-        return ExitCode::from(2);
+    let answer = match arguments.as_slice() {
+        [_, flag, workspace, request] if flag == "--call" => call(workspace, request),
+        [_, workspace, file] => symbols(workspace, file),
+        _ => {
+            eprintln!("usage: embedded [--unregistered] WORKSPACE FILE");
+            eprintln!("       embedded --call WORKSPACE REQUEST");
+            return ExitCode::from(2);
+        }
     };
-
-    let answer = lspctl::Backend::open(Path::new(workspace), Some("fake"), None)
-        .and_then(|backend| backend.document_symbols(Path::new(file)));
     match answer {
         Ok(answer) => {
-            let digest = answer
-                .evidence
-                .documents
-                .first()
-                .map(|document| &document.digest);
-            println!(
-                "{}",
-                json!({
-                    "result": answer.result,
-                    "ownerGeneration": answer.evidence.owner_generation,
-                    "digest": digest,
-                })
-            );
+            println!("{answer}");
             ExitCode::SUCCESS
         }
         Err(failure) => {
-            println!("{}", json!({"code": failure.code}));
+            let mut answer = json!({"code": failure.code});
+            if arguments.len() == 4 {
+                answer["data"] = failure.data;
+            }
+            println!("{answer}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn open(workspace: &OsString) -> Result<Backend, Failure> {
+    Backend::open(Path::new(workspace), Some("fake"), None)
+}
+
+fn symbols(workspace: &OsString, file: &OsString) -> Result<Value, Failure> {
+    let answer = open(workspace)?.document_symbols(Path::new(file))?;
+    let digest = answer
+        .evidence
+        .documents
+        .first()
+        .map(|document| &document.digest);
+    Ok(json!({
+        "result": answer.result,
+        "ownerGeneration": answer.evidence.owner_generation,
+        "digest": digest,
+    }))
+}
+
+fn call(workspace: &OsString, request: &OsString) -> Result<Value, Failure> {
+    let backend = open(workspace)?;
+    let request: Value =
+        serde_json::from_str(request.to_str().unwrap()).expect("REQUEST must be JSON");
+    let text = |name: &str| request[name].as_str().unwrap_or_default();
+    let expected = request["expected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|target| ExpectedTarget {
+            path: target["path"].as_str().unwrap().into(),
+            digest: target["digest"].as_str().unwrap().to_owned(),
+        })
+        .collect::<Vec<_>>();
+    match text("call") {
+        "evidence" => {
+            let answer = backend.document_symbols(Path::new(text("file")))?;
+            Ok(evidence_json(&answer.evidence))
+        }
+        "preview_edit" => backend
+            .preview_edit(
+                &request["edit"],
+                &evidence_from(&request["evidence"]),
+                &expected,
+            )
+            .map(|preview| json!(preview)),
+        "rename" => backend
+            .rename(
+                Path::new(text("file")),
+                SourcePosition { line: 0, column: 3 },
+                text("newName"),
+                &expected,
+            )
+            .map(|preview| json!(preview)),
+        "apply" => backend.apply(text("id")),
+        "preview_show" => backend.preview_show(text("id")),
+        "preview_discard" => backend.preview_discard(text("id")),
+        "receipt_show" => backend.receipt_show(text("id")),
+        other => panic!("unknown call {other}"),
+    }
+}
+
+fn evidence_json(evidence: &Evidence) -> Value {
+    let documents = evidence
+        .documents
+        .iter()
+        .map(|document| {
+            json!({"uri": document.uri, "digest": document.digest, "version": document.version})
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "workspaceUri": evidence.workspace_uri,
+        "server": evidence.server,
+        "sessionIdentity": evidence.session_identity,
+        "ownerGeneration": evidence.owner_generation,
+        "utf8": evidence.position_encoding == PositionEncoding::Utf8,
+        "documents": documents,
+    })
+}
+
+fn evidence_from(evidence: &Value) -> Evidence {
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    Evidence {
+        workspace_uri: text(&evidence["workspaceUri"]),
+        server: text(&evidence["server"]),
+        session_identity: text(&evidence["sessionIdentity"]),
+        owner_generation: text(&evidence["ownerGeneration"]),
+        position_encoding: if evidence["utf8"] == true {
+            PositionEncoding::Utf8
+        } else {
+            PositionEncoding::Utf16
+        },
+        documents: evidence["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|document| DocumentEvidence {
+                uri: text(&document["uri"]),
+                digest: text(&document["digest"]),
+                version: document["version"].as_i64().unwrap(),
+            })
+            .collect(),
     }
 }

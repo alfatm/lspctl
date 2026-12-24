@@ -32,6 +32,7 @@ use crate::{
         select_server,
     },
     contract::ContractFailure,
+    mutation::{ExpectedDigests, GuardRequest, require_observed},
     query::{
         Capabilities, DispatchFailure, DispatchRequest, DispatchResponse, PreviewCreator,
         PreviewProposal, QueryContext, QueryExecutionFailure, SessionDispatcher, compose, execute,
@@ -89,11 +90,32 @@ pub(crate) fn dispatch_session_command(
 pub(crate) fn dispatch_owner_query_command(
     invocation: &ParsedInvocation,
 ) -> Result<Value, QueryExecutionFailure> {
-    run_async(dispatch_owner_query(invocation))
+    run_async(dispatch_owner_query(invocation, None))
+}
+
+/// Runs a rename whose Preview may touch only the `expected` file states.
+pub(crate) fn dispatch_guarded_rename(
+    invocation: &ParsedInvocation,
+    expected: &ExpectedDigests,
+) -> Result<Value, QueryExecutionFailure> {
+    run_async(dispatch_owner_query(invocation, Some(expected)))
+}
+
+/// The generation of the Owner alive for this Session Identity. Starts none.
+pub(crate) fn live_owner_generation(
+    session_identity: &str,
+) -> Result<Option<String>, ContractFailure> {
+    let endpoint_path = OwnerStatePaths::new()?.endpoint_path(session_identity);
+    let Some(endpoint) = read_endpoint(&endpoint_path) else {
+        return Ok(None);
+    };
+    let alive = run_async(probe_endpoint(&endpoint)).is_ok();
+    Ok(alive.then_some(endpoint.owner_generation))
 }
 
 async fn dispatch_owner_query(
     invocation: &ParsedInvocation,
+    expected: Option<&ExpectedDigests>,
 ) -> Result<Value, QueryExecutionFailure> {
     let queue_deadline = invocation
         .option_string("--deadline")
@@ -160,6 +182,16 @@ async fn dispatch_owner_query(
     } else {
         None
     };
+    if let Some(expected) = expected {
+        require_text_synchronization(text_synchronization)?;
+        // The position is resolved in these bytes, which are read apart from the dispatched ones.
+        require_observed(
+            expected,
+            document
+                .iter()
+                .map(|snapshot| (snapshot.path.as_path(), Some(snapshot.digest.as_str()))),
+        )?;
+    }
     let mut diagnostics = DiagnosticCache::new(
         configuration.synchronization.max_diagnostic_snapshots,
         configuration.synchronization.max_diagnostic_bytes,
@@ -226,13 +258,16 @@ async fn dispatch_owner_query(
             }
         }
     }
-    let composed = compose(
+    let mut composed = compose(
         invocation,
         document.as_ref(),
         position_encoding,
         &capabilities,
         Some(&diagnostics),
     )?;
+    if let (Some(expected), Some(request)) = (expected, &mut composed.request) {
+        request.synchronized_files = expected.keys().cloned().collect();
+    }
     let context = QueryContext {
         workspace_uri: configuration.workspace_uri.clone(),
         server: authorized.server.name.clone(),
@@ -275,11 +310,16 @@ async fn dispatch_owner_query(
             configuration.synchronization.max_total_text_bytes,
         ),
         text_synchronization,
+        expected,
     };
     let mut previews = MutationPreviewCreator {
         configuration: &configuration,
         authorized: &authorized,
         position_encoding,
+        guard: expected.map(|expected| GuardRequest {
+            owner_generation: &endpoint.owner_generation,
+            expected,
+        }),
     };
     execute(
         &mut dispatcher,
@@ -288,6 +328,30 @@ async fn dispatch_owner_query(
         &mut diagnostics,
         &mut previews,
     )
+}
+
+/// Without didOpen a server answers from bytes nobody can name.
+fn require_text_synchronization(
+    text_synchronization: TextSynchronization,
+) -> Result<(), ContractFailure> {
+    if text_synchronization == TextSynchronization::OpenClose {
+        return Ok(());
+    }
+    Err(ContractFailure {
+        exit_code: 3,
+        category: "blocked",
+        code: "capability_unavailable",
+        message: "The selected server does not accept Document contents.".to_owned(),
+        stage: "dispatch",
+        delivery: "not_sent",
+        retry: "after_change",
+        data: json!({
+            "provider": "textSynchronization",
+            "state": "unsupported",
+            "capabilityPath": "capabilities.textDocumentSync",
+            "problems": []
+        }),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -350,6 +414,7 @@ struct OwnerQueryDispatcher<'a> {
     server_explicitly_selected: bool,
     documents: DocumentStore,
     text_synchronization: TextSynchronization,
+    expected: Option<&'a ExpectedDigests>,
 }
 
 impl SessionDispatcher for OwnerQueryDispatcher<'_> {
@@ -383,6 +448,18 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                 language_id: snapshot.language_id,
                 expected_digest: snapshot.digest,
             });
+        }
+        if let Some(expected) = self.expected {
+            require_observed(
+                expected,
+                synchronized.iter().map(|document| {
+                    (
+                        document.path.as_path(),
+                        Some(document.expected_digest.as_str()),
+                    )
+                }),
+            )
+            .map_err(DispatchFailure::from)?;
         }
         if let Some(params) = request.params.as_mut() {
             if request.partial_results && params.is_object() {
@@ -449,6 +526,17 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
         let synchronization = response
             .as_object_mut()
             .and_then(|object| object.remove("synchronization"));
+        if let Some(expected) = self.expected {
+            // An Owner over its limits closes a Document it has just opened, and omits it here.
+            let shown = shown_documents(synchronization.as_ref());
+            require_observed(
+                expected,
+                expected
+                    .keys()
+                    .map(|path| (path.as_path(), shown.get(path).map(String::as_str))),
+            )
+            .map_err(DispatchFailure::from)?;
+        }
         Ok(DispatchResponse {
             result,
             partial_results,
@@ -460,10 +548,26 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
     }
 }
 
+fn shown_documents(synchronization: Option<&Value>) -> ExpectedDigests {
+    synchronization
+        .and_then(|synchronization| synchronization["before"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|document| {
+            let uri = Url::parse(document["uri"].as_str()?).ok()?;
+            Some((
+                uri.to_file_path().ok()?,
+                document["digest"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 struct MutationPreviewCreator<'a> {
     configuration: &'a LoadedConfiguration,
     authorized: &'a AuthorizedServer,
     position_encoding: PositionEncoding,
+    guard: Option<GuardRequest<'a>>,
 }
 
 impl PreviewCreator for MutationPreviewCreator<'_> {
@@ -473,6 +577,7 @@ impl PreviewCreator for MutationPreviewCreator<'_> {
             self.authorized,
             self.position_encoding,
             proposal,
+            self.guard,
         )
     }
 }
