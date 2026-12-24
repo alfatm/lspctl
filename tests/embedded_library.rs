@@ -132,6 +132,20 @@ fn relative_file_resolves_against_the_workspace() {
 }
 
 #[test]
+fn navigation_is_refused_only_without_its_provider() {
+    let fixture = Fixture::new();
+
+    let supported = success(fixture.embedded(&["--implementation", "main.rs"]));
+    let unsupported = fixture.embedded(&["--declaration", "main.rs"]);
+
+    // The server answers a single Location, which the result carries as a list.
+    assert_eq!(supported["result"].as_array().unwrap().len(), 1);
+    assert_eq!(unsupported.status.code(), Some(1));
+    let failure: Value = serde_json::from_slice(&unsupported.stdout).unwrap();
+    assert_eq!(failure, json!({"code": "capability_unavailable"}));
+}
+
+#[test]
 fn build_info_agrees_with_the_version_command() {
     let output = Command::new(env!("CARGO_BIN_EXE_lspctl"))
         .arg("version")

@@ -1,4 +1,5 @@
-//! The smallest program that embeds lspctl: `embedded [--unregistered] WORKSPACE FILE`.
+//! The smallest program that embeds lspctl:
+//! `embedded [--unregistered | --declaration | --implementation] WORKSPACE FILE`.
 //!
 //! `embedded --call WORKSPACE REQUEST` makes the one guarded or record call the JSON names.
 
@@ -23,9 +24,12 @@ fn main() -> ExitCode {
     }
     let answer = match arguments.as_slice() {
         [_, flag, workspace, request] if flag == "--call" => call(workspace, request),
-        [_, workspace, file] => symbols(workspace, file),
+        [_, workspace, file] => query("", workspace, file),
+        [_, name, workspace, file] => query(name.to_str().unwrap_or_default(), workspace, file),
         _ => {
-            eprintln!("usage: embedded [--unregistered] WORKSPACE FILE");
+            eprintln!(
+                "usage: embedded [--unregistered | --declaration | --implementation] WORKSPACE FILE"
+            );
             eprintln!("       embedded --call WORKSPACE REQUEST");
             return ExitCode::from(2);
         }
@@ -37,7 +41,7 @@ fn main() -> ExitCode {
         }
         Err(failure) => {
             let mut answer = json!({"code": failure.code});
-            if arguments.len() == 4 {
+            if arguments[1] == "--call" {
                 answer["data"] = failure.data;
             }
             println!("{answer}");
@@ -50,8 +54,15 @@ fn open(workspace: &OsString) -> Result<Backend, Failure> {
     Backend::open(Path::new(workspace), Some("fake"), None)
 }
 
-fn symbols(workspace: &OsString, file: &OsString) -> Result<Value, Failure> {
-    let answer = open(workspace)?.document_symbols(Path::new(file))?;
+fn query(name: &str, workspace: &OsString, file: &OsString) -> Result<Value, Failure> {
+    let backend = open(workspace)?;
+    let file = Path::new(file);
+    let start = SourcePosition { line: 0, column: 0 };
+    let answer = match name {
+        "--declaration" => backend.declaration(file, start),
+        "--implementation" => backend.implementation(file, start),
+        _ => backend.document_symbols(file),
+    }?;
     let digest = answer
         .evidence
         .documents
@@ -146,5 +157,7 @@ fn evidence_from(evidence: &Value) -> Evidence {
                 version: document["version"].as_i64().unwrap(),
             })
             .collect(),
+        progress: Vec::new(),
+        refresh_failures: Vec::new(),
     }
 }

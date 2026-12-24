@@ -48,6 +48,9 @@ pub(crate) fn normalize_initialize_result(
     for (name, path) in [
         ("hover", "hoverProvider"),
         ("definition", "definitionProvider"),
+        ("declaration", "declarationProvider"),
+        ("typeDefinition", "typeDefinitionProvider"),
+        ("implementation", "implementationProvider"),
         ("references", "referencesProvider"),
         ("documentSymbols", "documentSymbolProvider"),
         ("workspaceSymbols", "workspaceSymbolProvider"),

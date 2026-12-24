@@ -530,12 +530,30 @@ pub(crate) fn effective_child_environment(
 
 fn is_transient_inherited_environment_key(key: &OsStr) -> bool {
     let key = key.to_string_lossy();
-    ["_", "OLDPWD", "PWD", "PS1", "PS2", "PS4", "SHLVL"]
-        .iter()
-        .any(|transient| key.eq_ignore_ascii_case(transient))
-        || key
-            .get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("PI_"))
+    // AI_AGENT, CLAUDECODE, the systemd keys and the prefixes name the calling agent, not the
+    // toolchain.
+    [
+        "_",
+        "OLDPWD",
+        "PWD",
+        "PS1",
+        "PS2",
+        "PS4",
+        "SHLVL",
+        "AI_AGENT",
+        "CLAUDECODE",
+        "INVOCATION_ID",
+        "JOURNAL_STREAM",
+        "SYSTEMD_EXEC_PID",
+    ]
+    .iter()
+    .any(|transient| key.eq_ignore_ascii_case(transient))
+        || ["PI_", "CLAUDE_", "T3CODE_", "OPENCODE_", "CODEX_"]
+            .iter()
+            .any(|agent| {
+                key.get(..agent.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(agent))
+            })
         || key.starts_with("__MISE_")
 }
 

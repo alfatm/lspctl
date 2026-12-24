@@ -27,6 +27,9 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QueryCommand {
     Definition,
+    Declaration,
+    TypeDefinition,
+    Implementation,
     References,
     Hover,
     DocumentSymbols,
@@ -48,6 +51,9 @@ impl QueryCommand {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Definition => "definition",
+            Self::Declaration => "declaration",
+            Self::TypeDefinition => "type-definition",
+            Self::Implementation => "implementation",
             Self::References => "references",
             Self::Hover => "hover",
             Self::DocumentSymbols => "document-symbols",
@@ -69,6 +75,9 @@ impl QueryCommand {
     pub(crate) fn from_path(path: &[String]) -> Option<Self> {
         Some(match path {
             [name] if name == "definition" => Self::Definition,
+            [name] if name == "declaration" => Self::Declaration,
+            [name] if name == "type-definition" => Self::TypeDefinition,
+            [name] if name == "implementation" => Self::Implementation,
             [name] if name == "references" => Self::References,
             [name] if name == "hover" => Self::Hover,
             [name] if name == "document-symbols" => Self::DocumentSymbols,
@@ -91,6 +100,9 @@ impl QueryCommand {
     pub(crate) fn method(self) -> Option<&'static str> {
         Some(match self {
             Self::Definition => "textDocument/definition",
+            Self::Declaration => "textDocument/declaration",
+            Self::TypeDefinition => "textDocument/typeDefinition",
+            Self::Implementation => "textDocument/implementation",
             Self::References => "textDocument/references",
             Self::Hover => "textDocument/hover",
             Self::DocumentSymbols => "textDocument/documentSymbol",
@@ -111,6 +123,13 @@ impl QueryCommand {
     fn provider(self) -> Option<ProviderRequirement> {
         Some(match self {
             Self::Definition => ProviderRequirement::new("definition", "definitionProvider"),
+            Self::Declaration => ProviderRequirement::new("declaration", "declarationProvider"),
+            Self::TypeDefinition => {
+                ProviderRequirement::new("typeDefinition", "typeDefinitionProvider")
+            }
+            Self::Implementation => {
+                ProviderRequirement::new("implementation", "implementationProvider")
+            }
             Self::References => ProviderRequirement::new("references", "referencesProvider"),
             Self::Hover => ProviderRequirement::new("hover", "hoverProvider"),
             Self::DocumentSymbols => {
@@ -384,7 +403,8 @@ pub(crate) struct DispatchRequest {
     pub(crate) params: Option<Value>,
     /// Native paths that the Owner must explicitly synchronize before raw dispatch.
     pub(crate) synchronized_files: Vec<PathBuf>,
-    /// Whether this named Workspace operation refreshes every Owner-open Document.
+    /// Whether the answer depends on files other than its own, so that every Owner-open Document
+    /// is refreshed first.
     pub(crate) refresh_open_documents: bool,
     /// Raw requests retain post-response staleness as metadata instead of failing.
     pub(crate) raw_request: bool,
@@ -626,7 +646,12 @@ pub(crate) fn compose(
                 Some(extra),
             ))
         }
-        QueryCommand::Definition | QueryCommand::Hover | QueryCommand::PrepareRename => {
+        QueryCommand::Definition
+        | QueryCommand::Declaration
+        | QueryCommand::TypeDefinition
+        | QueryCommand::Implementation
+        | QueryCommand::Hover
+        | QueryCommand::PrepareRename => {
             let document = required_document(document)?;
             Some(document_request(
                 command.method().unwrap(),
@@ -694,7 +719,17 @@ pub(crate) fn compose(
     if let Some(request) = &mut request {
         request.refresh_open_documents = matches!(
             command,
-            QueryCommand::WorkspaceSymbols
+            QueryCommand::Definition
+                | QueryCommand::Declaration
+                | QueryCommand::TypeDefinition
+                | QueryCommand::Implementation
+                | QueryCommand::References
+                | QueryCommand::Hover
+                | QueryCommand::PrepareRename
+                | QueryCommand::Rename
+                | QueryCommand::DocumentDiagnostics
+                | QueryCommand::CodeActions
+                | QueryCommand::WorkspaceSymbols
                 | QueryCommand::WorkspaceDiagnostics
                 | QueryCommand::ExecuteCommand
         );
@@ -1441,7 +1476,10 @@ pub(crate) fn normalize_named_result(
 ) -> Result<Value, ContractFailure> {
     let method = command.method().unwrap();
     match command {
-        QueryCommand::Definition => {
+        QueryCommand::Definition
+        | QueryCommand::Declaration
+        | QueryCommand::TypeDefinition
+        | QueryCommand::Implementation => {
             result = match result {
                 Value::Null => Value::Array(Vec::new()),
                 Value::Object(_) => Value::Array(vec![result]),
@@ -1624,7 +1662,10 @@ fn canonicalize_result_uris(
     };
     for (index, item) in items.iter_mut().enumerate() {
         match command {
-            QueryCommand::Definition => {
+            QueryCommand::Definition
+            | QueryCommand::Declaration
+            | QueryCommand::TypeDefinition
+            | QueryCommand::Implementation => {
                 if item.get("targetUri").is_some() {
                     canonicalize_uri_field(
                         item,
@@ -2092,6 +2133,9 @@ fn has_source_position(command: QueryCommand) -> bool {
     matches!(
         command,
         QueryCommand::Definition
+            | QueryCommand::Declaration
+            | QueryCommand::TypeDefinition
+            | QueryCommand::Implementation
             | QueryCommand::References
             | QueryCommand::Hover
             | QueryCommand::PrepareRename

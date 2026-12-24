@@ -22,6 +22,9 @@ pub(crate) struct OwnerEndpoint {
     pub(crate) owner_pid: u32,
     pub(crate) started_at: String,
     pub(crate) state: String,
+    /// Absent from an Owner older than this field.
+    #[serde(default)]
+    pub(crate) owner_build: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failure: Option<Value>,
 }
