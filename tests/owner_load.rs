@@ -360,6 +360,25 @@ fn cold_worktrees_are_answered_by_their_own_owners() {
 }
 
 #[test]
+fn workspace_put_where_another_one_was_gets_its_own_owner() {
+    let fixture = Fixture::new();
+    let first = fixture.worktree("project");
+    let generation = |workspace: &Path| {
+        let answer = success(fixture.spawn_text_query(workspace));
+        answer["context"]["ownerGeneration"].to_string()
+    };
+    let before = generation(&first);
+    assert_eq!(generation(&first), before);
+
+    fs::rename(&first, first.with_file_name("moved")).unwrap();
+    let second = fixture.worktree("project");
+    assert_eq!(second, first);
+    let after = generation(&second);
+    assert_ne!(after, before);
+    assert_eq!(generation(&second), after);
+}
+
+#[test]
 fn client_that_is_not_admitted_waits_until_its_deadline() {
     let fixture = Fixture::new();
     let workspace = fixture.workspace();

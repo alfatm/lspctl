@@ -595,6 +595,7 @@ pub(crate) fn session_identity(
         "lspctl-session-identity-v1",
         &json!({
             "workspaceUri": configuration.workspace_uri,
+            "workspaceDirectory": directory_id(&configuration.workspace),
             "server": server.name,
             "resolvedExecutablePath": encode_os_string(executable.as_os_str()),
             "args": server.args.value,
@@ -618,6 +619,23 @@ pub(crate) fn session_identity(
         }),
     );
     format!("sid_{}", digest.trim_start_matches("sha256:"))
+}
+
+/// Tells a Workspace from another one that was put at its path after it was moved away. The language
+/// server watches the directory that moved, so its answers would be about the wrong files.
+#[cfg(unix)]
+fn directory_id(path: &Path) -> Value {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::metadata(path).map_or(Value::Null, |metadata| {
+        json!([metadata.dev(), metadata.ino()])
+    })
+}
+
+/// The standard library has no stable file identity here.
+#[cfg(not(unix))]
+fn directory_id(_: &Path) -> Value {
+    Value::Null
 }
 
 #[cfg(unix)]
