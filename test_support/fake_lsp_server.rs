@@ -205,9 +205,24 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
             Some("textDocument/definition")
             | Some("textDocument/references")
             | Some("textDocument/documentSymbol")
-            | Some("textDocument/formatting")
-            | Some("textDocument/codeAction") => {
+            | Some("textDocument/formatting") => {
                 if result(&mut output, &message, json!([]), scenario).is_err() {
+                    return ExitCode::from(1);
+                }
+            }
+            // An action only for a client that names a kind: it holds what it was asked for.
+            Some("textDocument/codeAction") => {
+                let params = &message["params"];
+                let actions = if params["context"]["only"].is_null() {
+                    json!([])
+                } else {
+                    json!([{
+                        "title": "example",
+                        "data": [params["range"], params["context"]],
+                        "edit": {"changes": {}}
+                    }])
+                };
+                if result(&mut output, &message, actions, scenario).is_err() {
                     return ExitCode::from(1);
                 }
             }

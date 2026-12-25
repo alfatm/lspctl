@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fmt,
+    ops::Range,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -288,6 +289,42 @@ impl Backend {
     /// What `item` calls; see `incoming_calls`.
     pub fn outgoing_calls(&self, file: &Path, item: &Value) -> Result<QueryResult, Failure> {
         self.query("outgoing-calls", self.item_options(file, item))
+    }
+
+    /// The `CodeAction`s and `Command`s for a range, whose end is not before its start. `context` is a
+    /// `CodeActionContext`.
+    pub fn code_actions(
+        &self,
+        file: &Path,
+        range: Range<SourcePosition>,
+        context: &Value,
+        limit: usize,
+    ) -> Result<QueryResult, Failure> {
+        let number = |number: u32| OsString::from(number.to_string());
+        self.query(
+            "code-actions",
+            vec![
+                self.file_option(file),
+                ("--start-line", number(range.start.line)),
+                ("--start-column", number(range.start.column)),
+                ("--end-line", number(range.end.line)),
+                ("--end-column", number(range.end.column)),
+                ("--context-json", context.to_string().into()),
+                limit_option(limit),
+            ],
+        )
+    }
+
+    /// `action`, which is one of an earlier answer about `file`, unchanged, with the edit the server
+    /// had left out. Makes no Preview: `preview_edit` takes the edit.
+    pub fn resolve_code_action(&self, file: &Path, action: &Value) -> Result<QueryResult, Failure> {
+        self.query(
+            "resolved-code-action",
+            vec![
+                self.file_option(file),
+                ("--action-json", action.to_string().into()),
+            ],
+        )
     }
 
     pub fn document_diagnostics(&self, file: &Path) -> Result<QueryResult, Failure> {

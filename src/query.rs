@@ -45,6 +45,8 @@ pub(crate) enum QueryCommand {
     Format,
     CodeActions,
     ResolveCodeAction,
+    /// The resolved action itself, where `ResolveCodeAction` answers with a Preview of its edit.
+    ResolvedCodeAction,
     ExecuteCommand,
     Raw,
     Capabilities,
@@ -72,6 +74,7 @@ impl QueryCommand {
             Self::Format => "format",
             Self::CodeActions => "code-actions",
             Self::ResolveCodeAction => "resolve-code-action",
+            Self::ResolvedCodeAction => "resolved-code-action",
             Self::ExecuteCommand => "execute-command",
             Self::Raw => "raw",
             Self::Capabilities => "capabilities",
@@ -99,6 +102,7 @@ impl QueryCommand {
             [name] if name == "format" => Self::Format,
             [name] if name == "code-actions" => Self::CodeActions,
             [name] if name == "resolve-code-action" => Self::ResolveCodeAction,
+            [name] if name == "resolved-code-action" => Self::ResolvedCodeAction,
             [name] if name == "execute-command" => Self::ExecuteCommand,
             [name] if name == "raw" => Self::Raw,
             [name] if name == "capabilities" => Self::Capabilities,
@@ -126,7 +130,7 @@ impl QueryCommand {
             Self::Rename => "textDocument/rename",
             Self::Format => "textDocument/formatting",
             Self::CodeActions => "textDocument/codeAction",
-            Self::ResolveCodeAction => "codeAction/resolve",
+            Self::ResolveCodeAction | Self::ResolvedCodeAction => "codeAction/resolve",
             Self::ExecuteCommand => "workspace/executeCommand",
             Self::Raw => return None,
         })
@@ -160,7 +164,7 @@ impl QueryCommand {
                 ProviderRequirement::new("rename", "renameProvider")
             }
             Self::Format => ProviderRequirement::new("formatting", "documentFormattingProvider"),
-            Self::CodeActions | Self::ResolveCodeAction => {
+            Self::CodeActions | Self::ResolveCodeAction | Self::ResolvedCodeAction => {
                 ProviderRequirement::new("codeActions", "codeActionProvider")
             }
             Self::ExecuteCommand => {
@@ -350,7 +354,9 @@ impl Capabilities {
         let options = provider.options.as_ref().and_then(Value::as_object);
         let required_option = match command {
             QueryCommand::PrepareRename => Some(("prepareProvider", true)),
-            QueryCommand::ResolveCodeAction => Some(("resolveProvider", true)),
+            QueryCommand::ResolveCodeAction | QueryCommand::ResolvedCodeAction => {
+                Some(("resolveProvider", true))
+            }
             QueryCommand::WorkspaceDiagnostics => Some(("workspaceDiagnostics", true)),
             _ => None,
         };
@@ -735,6 +741,14 @@ pub(crate) fn compose(
             command.method().unwrap(),
             object_json_input(invocation, "--action-json", "--action-file", "CodeAction")?,
         )),
+        QueryCommand::ResolvedCodeAction => {
+            let action =
+                object_json_input(invocation, "--action-json", "--action-file", "CodeAction")?;
+            let mut request = request(command.method().unwrap(), action);
+            let document = required_document(document)?;
+            request.synchronized_files.push(document.path.clone());
+            Some(request)
+        }
         QueryCommand::ExecuteCommand => Some(request(
             command.method().unwrap(),
             json!({
@@ -765,6 +779,7 @@ pub(crate) fn compose(
                 | QueryCommand::Rename
                 | QueryCommand::DocumentDiagnostics
                 | QueryCommand::CodeActions
+                | QueryCommand::ResolvedCodeAction
                 | QueryCommand::WorkspaceSymbols
                 | QueryCommand::WorkspaceDiagnostics
                 | QueryCommand::ExecuteCommand
@@ -1594,7 +1609,7 @@ pub(crate) fn normalize_named_result(
                 ));
             }
         }
-        QueryCommand::ResolveCodeAction => {
+        QueryCommand::ResolveCodeAction | QueryCommand::ResolvedCodeAction => {
             if !result.is_object() {
                 return Err(invalid_result(method, "a CodeAction object", "$"));
             }

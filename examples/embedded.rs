@@ -1,5 +1,5 @@
 //! The smallest program that embeds lspctl:
-//! `embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing] WORKSPACE FILE`.
+//! `embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing | --action] WORKSPACE FILE`.
 //!
 //! `embedded --call WORKSPACE REQUEST` makes the one guarded or record call the JSON names.
 
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
         [_, name, workspace, file] => query(name.to_str().unwrap_or_default(), workspace, file),
         _ => {
             eprintln!(
-                "usage: embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing] WORKSPACE FILE"
+                "usage: embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing | --action] WORKSPACE FILE"
             );
             eprintln!("       embedded --call WORKSPACE REQUEST");
             return ExitCode::from(2);
@@ -69,6 +69,12 @@ fn query(name: &str, workspace: &OsString, file: &OsString) -> Result<Value, Fai
             } else {
                 backend.outgoing_calls(file, item)
             }
+        }
+        "--action" => {
+            let range = start..SourcePosition { line: 0, column: 2 };
+            let context = json!({"diagnostics": [], "only": ["quickfix"]});
+            let actions = backend.code_actions(file, range, &context, 100)?;
+            backend.resolve_code_action(file, &actions.result[0])
         }
         _ => backend.document_symbols(file),
     }?;

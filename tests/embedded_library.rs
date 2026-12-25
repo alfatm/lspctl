@@ -163,6 +163,31 @@ fn a_call_hierarchy_item_goes_back_to_the_server_as_it_came() {
 }
 
 #[test]
+fn a_code_action_is_resolved_as_it_came_and_makes_no_preview() {
+    let fixture = Fixture::new();
+
+    let resolved = success(fixture.embedded(&["--action", "main.rs"]));
+
+    let range = json!({
+        "start": {"line": 0, "character": 0},
+        "end": {"line": 0, "character": 2}
+    });
+    let context = json!({"diagnostics": [], "only": ["quickfix"]});
+    assert_eq!(
+        resolved["result"],
+        json!({"title": "example", "data": [range, context], "edit": {"changes": {}}})
+    );
+    assert!(resolved["digest"].is_string());
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("state/lspctl/mutation-v1")
+            .exists()
+    );
+}
+
+#[test]
 fn build_info_agrees_with_the_version_command() {
     let output = Command::new(env!("CARGO_BIN_EXE_lspctl"))
         .arg("version")
