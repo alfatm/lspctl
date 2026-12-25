@@ -177,6 +177,7 @@ fn evidence_from(evidence: &Value) -> Evidence {
             })
             .collect(),
         progress: Vec::new(),
+        server_status: None,
         refresh_failures: Vec::new(),
     }
 }

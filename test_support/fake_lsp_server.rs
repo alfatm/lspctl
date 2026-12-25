@@ -572,6 +572,18 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
+            Some("test/server-status") => {
+                let status = json!({
+                    "jsonrpc": "2.0",
+                    "method": "experimental/serverStatus",
+                    "params": message["params"]
+                });
+                if write_frame(&mut output, &status, scenario).is_err()
+                    || result(&mut output, &message, json!({"fixture": true}), scenario).is_err()
+                {
+                    return ExitCode::from(1);
+                }
+            }
             Some("test/progress-burst") => {
                 // One write, so that `end` reaches the Owner before it has answered `create`.
                 let token = "fixture-burst";

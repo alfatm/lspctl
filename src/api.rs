@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
@@ -92,6 +92,16 @@ pub struct DocumentEvidence {
 }
 
 /// Which live session answered, and which file bytes it had been shown.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServerStatus {
+    /// `ok`, `warning` or `error`. With `error` it may know nothing of the Workspace, and still answer
+    /// every query with success.
+    pub health: String,
+    /// Whether it has loaded and indexed all it is going to.
+    pub quiescent: bool,
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Evidence {
     pub workspace_uri: String,
@@ -104,6 +114,8 @@ pub struct Evidence {
     /// Work the server reported as running when it answered: an empty result may then be
     /// incomplete.
     pub progress: Vec<Value>,
+    /// What the server last said of itself; `None` for one that never does.
+    pub server_status: Option<ServerStatus>,
     /// Open Documents that could not be read again, so the server no longer holds them.
     pub refresh_failures: Vec<Value>,
 }
@@ -516,6 +528,11 @@ fn query_result(envelope: Value) -> Result<QueryResult, Failure> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let server_status = envelope
+        .pointer("/context/serverStatus")
+        .map(ServerStatus::deserialize)
+        .transpose()
+        .map_err(|_| malformed("/context/serverStatus"))?;
     let refresh_failures = field(
         &envelope,
         "/context/synchronization/failures",
@@ -530,6 +547,7 @@ fn query_result(envelope: Value) -> Result<QueryResult, Failure> {
         position_encoding,
         documents,
         progress,
+        server_status,
         refresh_failures,
     };
     let page = envelope.get("page").map(page).transpose()?;

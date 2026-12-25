@@ -52,6 +52,7 @@ const TRACE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 const SERVER_STDERR_TAIL_BYTES: usize = 64 * 1024;
 const OWNER_RESPONSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVER_REQUEST_LIMIT: usize = 64;
+const SERVER_STATUS_MESSAGE_CHARACTERS: usize = 2000;
 /// Notifications that carry no state lspctl keeps, so that one of them can be lost.
 const STATELESS_NOTIFICATIONS: [&str; 4] = [
     "window/logMessage",
@@ -280,6 +281,8 @@ struct LspRuntime {
     diagnostics: DiagnosticCache,
     documents: DocumentStore,
     progress: BTreeMap<String, Value>,
+    /// What the server last said of itself; `None` for one that never does.
+    server_status: Option<Value>,
     server_requests: ServerRequestQueue,
     settings: Value,
     workspace_uri: String,
@@ -840,6 +843,7 @@ impl LspRuntime {
                 settings.max_total_text_bytes,
             ),
             progress: BTreeMap::new(),
+            server_status: None,
             server_requests: ServerRequestQueue::default(),
             settings: settings.settings.clone(),
             workspace_uri: bootstrap.workspace_uri.clone(),
@@ -1253,6 +1257,9 @@ impl LspRuntime {
                                 crate::workspace::TextSynchronization::OpenClose => "open_close",
                             }
                         });
+                        if let Some(status) = &self.server_status {
+                            output["serverStatus"] = status.clone();
+                        }
                         if let Some(trace) = query.trace {
                             output["trace"] = trace.render();
                         }
@@ -2325,6 +2332,10 @@ impl LspRuntime {
             "$/progress" if message.pointer("/params/token") != partial_token => {
                 self.update_work_done_progress(message);
             }
+            "experimental/serverStatus" => {
+                self.server_status =
+                    server_status(&message["params"]).or(self.server_status.take());
+            }
             "telemetry/event" | "$/cancelRequest" => {}
             _ => {}
         }
@@ -2936,6 +2947,20 @@ fn queue_deadline_failure(deadline: Duration) -> Value {
     })
 }
 
+/// An extension of rust-analyzer: whether it could load the workspace, and whether it is done with
+/// it. Progress alone tells neither: it ends when loading fails, and pauses between the stages.
+fn server_status(params: &Value) -> Option<Value> {
+    let mut status = json!({
+        "health": params["health"].as_str()?,
+        "quiescent": params["quiescent"].as_bool()?,
+    });
+    if let Some(message) = params["message"].as_str() {
+        let kept = message.chars().take(SERVER_STATUS_MESSAGE_CHARACTERS);
+        status["message"] = Value::String(kept.collect());
+    }
+    Some(status)
+}
+
 fn initializing_status(bootstrap: &OwnerBootstrap) -> Value {
     json!({
         "sessionIdentity": bootstrap.session_identity,
@@ -2971,7 +2996,7 @@ fn status_result(
     let idle_deadline = active_query
         .is_none()
         .then(|| rfc3339_after(idle_deadline.saturating_duration_since(Instant::now())));
-    json!({
+    let mut result = json!({
         "sessionIdentity": bootstrap.session_identity,
         "ownerGeneration": bootstrap.owner_generation,
         "workspaceUri": bootstrap.workspace_uri,
@@ -2984,7 +3009,11 @@ fn status_result(
         "activeQuery": active_query,
         "capabilities": lsp.negotiated.providers_json(),
         "progress": lsp.progress.values().collect::<Vec<_>>()
-    })
+    });
+    if let Some(status) = &lsp.server_status {
+        result["serverStatus"] = status.clone();
+    }
+    result
 }
 
 #[derive(Default)]

@@ -425,6 +425,7 @@ pub(crate) struct DispatchResponse {
     pub(crate) trace: Option<Value>,
     pub(crate) apply_edit_ledger: Vec<Value>,
     pub(crate) server_progress: Vec<Value>,
+    pub(crate) server_status: Option<Value>,
     pub(crate) synchronization: Option<Value>,
 }
 
@@ -537,6 +538,7 @@ pub(crate) struct QueryContext {
     pub(crate) owner_generation: String,
     pub(crate) result_position_encoding: PositionEncoding,
     pub(crate) server_progress: Vec<Value>,
+    pub(crate) server_status: Option<Value>,
     pub(crate) synchronization: Value,
     pub(crate) recovery: Value,
 }
@@ -557,6 +559,9 @@ impl QueryContext {
         }
         if !self.server_progress.is_empty() {
             context["serverProgress"] = Value::Array(self.server_progress.clone());
+        }
+        if let Some(status) = &self.server_status {
+            context["serverStatus"] = status.clone();
         }
         context
     }
@@ -784,6 +789,7 @@ pub(crate) fn execute(
         context.synchronization = synchronization;
     }
     context.server_progress = response.server_progress.clone();
+    context.server_status = response.server_status.clone();
     let context = context.json(has_source_position(composed.command));
     if composed.command == QueryCommand::Raw {
         return query_envelope(

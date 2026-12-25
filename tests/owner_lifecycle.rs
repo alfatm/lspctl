@@ -2320,3 +2320,45 @@ fn progress_that_ends_before_its_token_is_answered_leaves_nothing_running() {
     assert_eq!(answer["context"].get("serverProgress"), None, "{answer}");
     synchronization_stop(&fixture);
 }
+
+#[test]
+fn server_status_is_told_with_every_answer_until_the_next_one() {
+    let fixture = Fixture::with_configuration(&[], "");
+    let _cleanup = StopOwnerOnPanic(&fixture, "fake");
+    let workspace = fixture.workspace.to_str().unwrap();
+    let ask = |method: &str, params: &Value| {
+        let params = params.to_string();
+        let answer = fixture.command(&[
+            "raw",
+            "--workspace",
+            workspace,
+            "--server",
+            "fake",
+            "--method",
+            method,
+            "--params-json",
+            &params,
+        ]);
+        answer["context"].get("serverStatus").cloned()
+    };
+    let listed = || {
+        let listed = fixture.command(&["session", "list", "--workspace", workspace]);
+        listed["result"][0].get("serverStatus").cloned()
+    };
+    assert_eq!(ask("test/echo", &json!({})), None);
+    assert_eq!(listed(), None);
+
+    let failed = json!({"health": "error", "quiescent": true, "message": "x".repeat(3000)});
+    let kept = json!({"health": "error", "quiescent": true, "message": "x".repeat(2000)});
+    assert_eq!(ask("test/server-status", &failed), Some(kept.clone()));
+    assert_eq!(ask("test/echo", &json!({})), Some(kept.clone()));
+    assert_eq!(listed(), Some(kept.clone()));
+    // One that cannot be read says nothing new.
+    assert_eq!(ask("test/server-status", &json!({"health": 1})), Some(kept));
+
+    let well = json!({"health": "ok", "quiescent": false, "message": null});
+    let kept = json!({"health": "ok", "quiescent": false});
+    assert_eq!(ask("test/server-status", &well), Some(kept.clone()));
+    assert_eq!(listed(), Some(kept));
+    synchronization_stop(&fixture);
+}

@@ -1,4 +1,7 @@
 {
+  "experimental": {
+    "serverStatusNotification": true
+  },
   "workspace": {
     "applyEdit": true,
     "workspaceEdit": {

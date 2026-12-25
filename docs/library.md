@@ -32,6 +32,7 @@ Owner that is already running.
 | `setup` | judges every declared server as a query would (executable, Trust) and starts none |
 | Edits | `preview_edit` and `rename` create a guarded Preview; `apply` writes it |
 | Empty result | check `Evidence.progress`: a server that is still indexing answers an empty list with success |
+| The server's own state | `Evidence.server_status`, from servers that send `experimental/serverStatus` as rust-analyzer does: until it is `quiescent` it is still loading, also while no progress runs; with health `error` it may not have loaded the project at all, and answers empty lists with success |
 | Open files changed on disk | refreshed before every query that depends on other files; one that cannot be read is listed in `Evidence.refresh_failures` and does not fail the query |
 | More files than `synchronization.max_open_documents` | the one whose last query is the oldest is closed first; the refresh above does not count as a query |
 | Owner of another build | refused with `owner_build_incompatible` and left running, because another client may be using it; after `lspctl session stop` the next query starts one of its own build. Two frontends share an Owner only when both are built from one lspctl commit |

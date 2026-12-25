@@ -295,6 +295,7 @@ async fn dispatch_owner_query(
         owner_generation: endpoint.owner_generation.clone(),
         result_position_encoding: position_encoding,
         server_progress: Vec::new(),
+        server_status: None,
         synchronization: json!({
             "mode": if invocation.command_path().first().is_some_and(|command| command == "workspace-diagnostics") {
                 "workspace"
@@ -571,6 +572,9 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
             .and_then(|object| object.remove("serverProgress"))
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default();
+        let server_status = response
+            .as_object_mut()
+            .and_then(|object| object.remove("serverStatus"));
         let synchronization = response
             .as_object_mut()
             .and_then(|object| object.remove("synchronization"));
@@ -588,6 +592,7 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
             trace,
             apply_edit_ledger,
             server_progress,
+            server_status,
             synchronization,
         })
     }
