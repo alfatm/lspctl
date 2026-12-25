@@ -668,6 +668,31 @@ fn rename_names_an_expected_file_without_a_route() {
 }
 
 #[test]
+fn rename_edits_a_file_that_another_server_answers_for() {
+    let fixture = Fixture::new(&[]);
+    let configuration = fixture.root.path().join("config/lspctl/config.toml");
+    let text = fs::read_to_string(&configuration).unwrap();
+    let both = text.replace(
+        "routes = [",
+        "routes = [{ server = \"other\", language_id = \"text\", extensions = [\".txt\"] }, ",
+    );
+    fs::write(
+        &configuration,
+        both + "[servers.other]\nexecutable = \"/none\"\n",
+    )
+    .unwrap();
+    fs::rename(
+        fixture.workspace.join("other.rs"),
+        fixture.workspace.join("notes.txt"),
+    )
+    .unwrap();
+
+    let id = fixture.preview_id(&["main.rs", "notes.txt"]);
+
+    assert!(id.starts_with("prv_"), "{id}");
+}
+
+#[test]
 fn rename_refuses_a_server_that_takes_no_document_contents() {
     // The other scenarios announce no capabilities.
     let fixture = Fixture::new(&["--scenario=fragmented"]);

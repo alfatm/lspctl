@@ -100,7 +100,7 @@ names the missing files, to be read and passed next time.
 | Create, rename, delete of a file | refused, even on expected files |
 | `rename` | shows every expected file to the server first; its own file must be one of them, and the server must accept Document contents |
 | Size of a `rename` | the expected files must fit `synchronization.max_open_documents` (128 by default) and `synchronization.max_total_text_bytes` together, because the server has to hold them all open |
-| Expected file without a language route | `rename` is refused with `server_selection_failed`; `data.path` names the file |
+| Expected file without a language route, of this server or of another | `rename` is refused with `server_selection_failed`; `data.path` names the file |
 | Edits the server sends on its own during a `rename` | refused with their Previews discarded, whatever the rename itself answers; the command line keeps them as separate Previews |
 | `preview_edit` | needs the `Evidence` of the query its ranges come from, while the Owner that answered is alive. The evidence must hold every file the edit touches, in its expected state: a query on one file proves nothing about the ranges in another |
 | Edit that changes nothing | `None`, and no Preview |

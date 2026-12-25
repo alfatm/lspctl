@@ -137,6 +137,7 @@
       },
       "honorsChangeAnnotations": true
     },
+    "callHierarchy": {},
     "rename": {
       "prepareSupport": true,
       "honorsChangeAnnotations": true

@@ -405,10 +405,9 @@ pub(crate) fn document_language_id(
         return Ok(explicit.to_owned());
     }
     let file = file.to_string_lossy().to_ascii_lowercase();
-    let matching = configuration
+    let (own, others): (Vec<_>, Vec<_>) = configuration
         .routes
         .iter()
-        .filter(|route| route.server == server)
         .flat_map(|route| {
             route
                 .extensions
@@ -416,15 +415,16 @@ pub(crate) fn document_language_id(
                 .map(move |extension| (route, extension))
         })
         .filter(|(_, extension)| file.ends_with(&extension.to_ascii_lowercase()))
-        .collect::<Vec<_>>();
+        .partition(|(route, _)| route.server == server);
+    // A server may edit files that another one answers for: a rename in TypeScript reaches into
+    // Svelte components.
+    let matching = if own.is_empty() { others } else { own };
     let longest = matching
         .iter()
         .map(|(_, extension)| extension.len())
         .max()
         .ok_or_else(|| {
-            server_selection_failure(
-                "No language route for the selected server matches a synchronized Document.",
-            )
+            server_selection_failure("No language route matches a synchronized Document.")
         })?;
     let languages = matching
         .into_iter()
