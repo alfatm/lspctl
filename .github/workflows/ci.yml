@@ -100,6 +100,9 @@ jobs:
       - name: Lint
         if: matrix.toolchain == 'stable'
         run: cargo clippy --locked --all-targets --features fake-server -- -D warnings
+      # The tests start the example, and --all-targets builds it only as a test of its own.
+      - name: Build the example
+        run: cargo build --locked --example embedded --features fake-server
       - name: Test
         run: cargo test --locked --all-targets --features fake-server
       - name: Check schema snapshot
@@ -139,6 +142,9 @@ jobs:
           key: macos-latest-stable
       - name: Lint
         run: cargo clippy --locked --all-targets --features fake-server -- -D warnings
+      # The tests start the example, and --all-targets builds it only as a test of its own.
+      - name: Build the example
+        run: cargo build --locked --example embedded --features fake-server
       - name: Test
         run: cargo test --locked --all-targets --features fake-server
       - name: Test release archive scaffolding
