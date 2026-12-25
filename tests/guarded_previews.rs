@@ -667,29 +667,63 @@ fn rename_names_an_expected_file_without_a_route() {
     assert_eq!(data["path"], json!(notes));
 }
 
-#[test]
-fn rename_edits_a_file_that_another_server_answers_for() {
-    let fixture = Fixture::new(&[]);
+/// `notes.txt` is routed to another server, and the server that renames edits it all the same.
+fn with_a_file_of_another_server(text: &str, log: &Path) -> Fixture {
+    let log = format!("--event-log={}", log.display());
+    let fixture = Fixture::new(&["--rename-also=notes.txt", &log]);
     let configuration = fixture.root.path().join("config/lspctl/config.toml");
-    let text = fs::read_to_string(&configuration).unwrap();
-    let both = text.replace(
+    let routes = fs::read_to_string(&configuration).unwrap().replace(
         "routes = [",
         "routes = [{ server = \"other\", language_id = \"text\", extensions = [\".txt\"] }, ",
     );
-    fs::write(
-        &configuration,
-        both + "[servers.other]\nexecutable = \"/none\"\n",
-    )
-    .unwrap();
-    fs::rename(
-        fixture.workspace.join("other.rs"),
-        fixture.workspace.join("notes.txt"),
-    )
-    .unwrap();
+    let servers = routes + "[servers.other]\nexecutable = \"/none\"\n";
+    fs::write(&configuration, servers).unwrap();
+    fs::write(fixture.workspace.join("notes.txt"), text).unwrap();
+    fixture
+}
 
-    let id = fixture.preview_id(&["main.rs", "notes.txt"]);
+#[test]
+fn rename_edits_a_file_of_another_server_without_opening_it() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let fixture = with_a_file_of_another_server("my foo\n", log.path());
+    let expected = json!([fixture.target("main.rs"), fixture.target("notes.txt")]);
 
-    assert!(id.starts_with("prv_"), "{id}");
+    let preview = fixture.call(rename(expected));
+
+    let events = fs::read_to_string(log.path()).unwrap();
+    assert_eq!(events.matches("didOpen").count(), 1, "{events}");
+    fixture.call(json!({"call": "apply", "id": preview["previewId"]}));
+    assert_eq!(fixture.read("notes.txt"), "my bar\n");
+}
+
+#[test]
+fn rename_refuses_other_text_in_a_file_of_another_server() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let fixture = with_a_file_of_another_server("the foo\n", log.path());
+    let expected = json!([fixture.target("main.rs"), fixture.target("notes.txt")]);
+
+    let data = fixture.refused(rename(expected), "proposal_stale");
+
+    assert_eq!(data["reasons"][0]["code"], "document_not_shown");
+    assert_eq!(
+        data["reasons"][0]["path"],
+        json!(fixture.workspace.join("notes.txt"))
+    );
+}
+
+#[test]
+fn rename_refuses_a_changed_file_of_another_server() {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let fixture = with_a_file_of_another_server("my foo\n", log.path());
+    let expected = json!([fixture.target("main.rs"), fixture.target("notes.txt")]);
+    fs::write(fixture.workspace.join("notes.txt"), "my foo, changed\n").unwrap();
+
+    let data = fixture.refused(rename(expected), "unexpected_target");
+
+    assert_eq!(
+        data["changed"][0]["path"],
+        json!(fixture.workspace.join("notes.txt"))
+    );
 }
 
 #[test]

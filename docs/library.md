@@ -98,9 +98,10 @@ names the missing files, to be read and passed next time.
 | Expected targets | at least one; one the edit does not touch is fine, one that no longer exists is refused |
 | Edits of one file | all computed on its expected bytes; a second operation that holds edits is refused, also when it spells the path differently |
 | Create, rename, delete of a file | refused, even on expected files |
-| `rename` | shows every expected file to the server first; its own file must be one of them, and the server must accept Document contents |
+| `rename` | shows every expected file it has a route for to the server first; its own file must be one of them, and the server must accept Document contents |
 | Size of a `rename` | the expected files must fit `synchronization.max_open_documents` (128 by default) and `synchronization.max_total_text_bytes` together, because the server has to hold them all open |
-| Expected file without a language route, of this server or of another | `rename` is refused with `server_selection_failed`; `data.path` names the file |
+| Expected file that only other servers have a route for | `rename` does not show it to the server, which reads it itself: it must be in its expected state when the Preview is made, and every edit in it must replace the same text as one in a file that was shown, else `proposal_stale` |
+| Expected file without a language route | `rename` is refused with `server_selection_failed`; `data.path` names the file |
 | Edits the server sends on its own during a `rename` | refused with their Previews discarded, whatever the rename itself answers; the command line keeps them as separate Previews |
 | `preview_edit` | needs the `Evidence` of the query its ranges come from, while the Owner that answered is alive. The evidence must hold every file the edit touches, in its expected state: a query on one file proves nothing about the ranges in another |
 | Edit that changes nothing | `None`, and no Preview |

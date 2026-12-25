@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::{api::DocumentEvidence, contract::ContractFailure};
+use crate::{api::DocumentEvidence, canonical_value::digest_raw_bytes, contract::ContractFailure};
 
 use super::{
     planner::{CanonicalOperation, CanonicalPlan, ManifestEntry, ResourceKind},
@@ -34,6 +34,8 @@ pub(crate) type ExpectedDigests = BTreeMap<PathBuf, String>;
 pub(crate) struct GuardRequest<'a> {
     pub(crate) owner_generation: &'a str,
     pub(crate) expected: &'a ExpectedDigests,
+    /// Expected files the server was not shown, because another one answers for them.
+    pub(crate) unopened: &'a BTreeSet<PathBuf>,
 }
 
 /// The proof a guarded Preview carries as `source.guard`.
@@ -63,7 +65,11 @@ impl PreviewGuard {
             .expected
             .iter()
             .filter(|(path, _)| touched.contains(path));
-        require_shown(edit, targets.clone(), documents)?;
+        let opened = targets
+            .clone()
+            .filter(|(path, _)| !request.unopened.contains(*path));
+        require_shown(edit, opened, documents)?;
+        require_known_names(plan, edit, request.unopened)?;
         Ok(Self {
             owner_generation: request.owner_generation.to_owned(),
             expected_targets: targets
@@ -206,6 +212,66 @@ pub(crate) fn require_shown<'a>(
                 "expectedDigest": expected,
                 "actualDigest": other
             }))
+        })
+        .collect::<Vec<_>>();
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(proposal_stale(
+        edit,
+        "The edit was not computed from the file states the caller verified.",
+        reasons,
+    ))
+}
+
+/// Refuses an edit of a file the server was not shown, unless it replaces what the edit also replaces
+/// in a file that was: the server may have read other bytes than those the plan was made on.
+fn require_known_names(
+    plan: &CanonicalPlan,
+    edit: &Value,
+    unopened: &BTreeSet<PathBuf>,
+) -> Result<(), ContractFailure> {
+    let mut known = BTreeSet::new();
+    let mut unproven = Vec::new();
+    for operation in &plan.operations {
+        let CanonicalOperation::Text {
+            path,
+            before_digest,
+            edits,
+            ..
+        } = operation
+        else {
+            continue;
+        };
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let read = digest_raw_bytes(&bytes) == *before_digest;
+        for edit in edits {
+            let replaced = bytes
+                .get(edit.start_byte as usize..edit.end_byte as usize)
+                .filter(|replaced| read && !replaced.is_empty())
+                .map(<[u8]>::to_vec);
+            if unopened.contains(path) {
+                unproven.push((path, replaced));
+            } else {
+                known.extend(replaced);
+            }
+        }
+    }
+    let reasons = unproven
+        .into_iter()
+        .filter(|(_, replaced)| {
+            let replaced = replaced.as_ref();
+            replaced.is_none_or(|replaced| !known.contains(replaced))
+        })
+        .map(|(path, _)| path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|path| {
+            json!({
+                "code": "document_not_shown",
+                "message": "Another server answers for this Document, and the edit replaces something else in it.",
+                "path": path
+            })
         })
         .collect::<Vec<_>>();
     if reasons.is_empty() {

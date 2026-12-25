@@ -9,6 +9,7 @@ mod process_supervision;
 mod session_log;
 
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -26,9 +27,9 @@ use url::Url;
 use crate::{
     cli::ParsedInvocation,
     configuration::{
-        AuthorizedServer, LoadedConfiguration, authorize_server, load_configuration,
-        resolved_user_state_directory, select_configured_server, select_named_server,
-        select_server,
+        AuthorizedServer, LoadedConfiguration, authorize_server, is_routed_elsewhere,
+        load_configuration, resolved_user_state_directory, select_configured_server,
+        select_named_server, select_server,
     },
     contract::ContractFailure,
     mutation::{
@@ -316,6 +317,12 @@ async fn dispatch_owner_query(
         }),
         recovery: json!({"required": false}),
     };
+    let unopened = expected
+        .into_iter()
+        .flat_map(ExpectedDigests::keys)
+        .filter(|path| is_routed_elsewhere(&configuration, &authorized.server.name, path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let mut dispatcher = OwnerQueryDispatcher {
         endpoint: &endpoint,
         request_timeout,
@@ -332,6 +339,7 @@ async fn dispatch_owner_query(
         ),
         text_synchronization,
         expected,
+        unopened: &unopened,
     };
     let mut previews = MutationPreviewCreator {
         configuration: &configuration,
@@ -340,6 +348,7 @@ async fn dispatch_owner_query(
         guard: expected.map(|expected| GuardRequest {
             owner_generation: &endpoint.owner_generation,
             expected,
+            unopened: &unopened,
         }),
     };
     execute(
@@ -433,6 +442,9 @@ struct OwnerQueryDispatcher<'a> {
     documents: DocumentStore,
     text_synchronization: TextSynchronization,
     expected: Option<&'a ExpectedDigests>,
+    /// Expected files that only another server is shown. A server may read them itself and still
+    /// misplace every range once they are opened with it: tsserver does with Svelte components.
+    unopened: &'a BTreeSet<PathBuf>,
 }
 
 impl SessionDispatcher for OwnerQueryDispatcher<'_> {
@@ -459,6 +471,10 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                 false,
             )
             .map_err(DispatchFailure::from)?;
+            if self.unopened.contains(&path) {
+                // The plan is made on the bytes on disk, and compared with the expected ones then.
+                continue;
+            }
             let language_id = document_language_id(
                 self.configuration,
                 self.server,
@@ -584,7 +600,10 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                 .as_ref()
                 .map(synchronized_documents)
                 .unwrap_or_default();
-            require_shown(&result, expected, &shown).map_err(DispatchFailure::from)?;
+            let opened = expected
+                .iter()
+                .filter(|(path, _)| !self.unopened.contains(*path));
+            require_shown(&result, opened, &shown).map_err(DispatchFailure::from)?;
         }
         Ok(DispatchResponse {
             result,

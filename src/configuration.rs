@@ -394,6 +394,25 @@ fn incomplete_server_declaration(name: &str) -> ContractFailure {
     }
 }
 
+/// Whether only other servers answer for the file.
+pub(crate) fn is_routed_elsewhere(
+    configuration: &LoadedConfiguration,
+    server: &str,
+    file: &Path,
+) -> bool {
+    let file = file.to_string_lossy().to_ascii_lowercase();
+    let servers = configuration
+        .routes
+        .iter()
+        .filter(|route| {
+            let mut extensions = route.extensions.iter();
+            extensions.any(|extension| file.ends_with(&extension.to_ascii_lowercase()))
+        })
+        .map(|route| route.server.as_str())
+        .collect::<BTreeSet<_>>();
+    !servers.is_empty() && !servers.contains(server)
+}
+
 /// Derives one synchronized Document language ID for the selected server.
 pub(crate) fn document_language_id(
     configuration: &LoadedConfiguration,
@@ -405,9 +424,10 @@ pub(crate) fn document_language_id(
         return Ok(explicit.to_owned());
     }
     let file = file.to_string_lossy().to_ascii_lowercase();
-    let (own, others): (Vec<_>, Vec<_>) = configuration
+    let matching = configuration
         .routes
         .iter()
+        .filter(|route| route.server == server)
         .flat_map(|route| {
             route
                 .extensions
@@ -415,16 +435,15 @@ pub(crate) fn document_language_id(
                 .map(move |extension| (route, extension))
         })
         .filter(|(_, extension)| file.ends_with(&extension.to_ascii_lowercase()))
-        .partition(|(route, _)| route.server == server);
-    // A server may edit files that another one answers for: a rename in TypeScript reaches into
-    // Svelte components.
-    let matching = if own.is_empty() { others } else { own };
+        .collect::<Vec<_>>();
     let longest = matching
         .iter()
         .map(|(_, extension)| extension.len())
         .max()
         .ok_or_else(|| {
-            server_selection_failure("No language route matches a synchronized Document.")
+            server_selection_failure(
+                "No language route for the selected server matches a synchronized Document.",
+            )
         })?;
     let languages = matching
         .into_iter()

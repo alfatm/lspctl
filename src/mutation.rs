@@ -6,6 +6,7 @@ mod planner;
 mod state;
 
 use std::{
+    collections::BTreeSet,
     env, fs,
     path::PathBuf,
     time::{Duration, Instant},
@@ -190,6 +191,7 @@ pub(crate) fn create_guarded_preview(
         Some(GuardRequest {
             owner_generation: &evidence.owner_generation,
             expected,
+            unopened: &BTreeSet::new(),
         }),
     )
 }
