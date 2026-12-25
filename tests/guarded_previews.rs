@@ -449,6 +449,54 @@ fn preview_edit_refuses_resource_operations() {
 }
 
 #[test]
+fn preview_edit_refuses_ranges_the_text_does_not_have() {
+    let fixture = Fixture::new(&[]);
+    // The crab is two UTF-16 units, 3 and 4 on its line.
+    fs::write(
+        fixture.workspace.join("main.rs"),
+        "// 🦀 a\r\nfn foo() {}\n",
+    )
+    .unwrap();
+    let edit = |ranges: &[[u32; 4]]| {
+        let edits = ranges
+            .iter()
+            .map(|[line, start, end_line, end]| {
+                json!({
+                    "range": {
+                        "start": {"line": line, "character": start},
+                        "end": {"line": end_line, "character": end}
+                    },
+                    "newText": "x"
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({"changes": {fixture.uri("main.rs"): edits}})
+    };
+    let request = |ranges: &[[u32; 4]]| {
+        fixture.preview_request(edit(ranges), json!([fixture.target("main.rs")]))
+    };
+
+    for (code, ranges) in [
+        ("invalid_range", &[[0, 4, 0, 5]][..]), // starts inside the crab
+        ("invalid_range", &[[0, 3, 0, 4]]),     // ends inside it
+        ("invalid_range", &[[1, 6, 1, 3]]),     // reversed
+        ("invalid_range", &[[0, 8, 0, 8]]),     // between the two bytes of a CRLF
+        ("invalid_range", &[[1, 0, 1, 99]]),    // past the end of the line
+        ("invalid_range", &[[9, 0, 9, 0]]),     // past the end of the text
+        ("overlapping_edits", &[[1, 3, 1, 6], [1, 5, 1, 8]]), // overlapping
+        ("overlapping_edits", &[[1, 3, 1, 6], [1, 3, 1, 3]]), // an insertion where a replacement starts
+    ] {
+        let data = fixture.refused(request(ranges), "invalid_workspace_edit");
+        assert_eq!(data["problems"][0]["code"], code, "{ranges:?}");
+    }
+
+    // The same places are fine where the text has them.
+    let preview = fixture.call(request(&[[0, 3, 0, 5], [1, 3, 1, 6], [1, 6, 1, 6]]));
+    fixture.call(json!({"call": "apply", "id": preview["previewId"]}));
+    assert_eq!(fixture.read("main.rs"), "// x a\r\nfn xx() {}\n");
+}
+
+#[test]
 fn symlink_out_of_the_workspace_is_refused() {
     let fixture = Fixture::new(&[]);
     let outside = fixture.root.path().join("outside.rs");
@@ -772,4 +820,24 @@ fn tampered_preview_is_refused_at_apply() {
         fs::write(&path, record.to_string()).unwrap();
         fixture.refused(json!({"call": "apply", "id": id}), code);
     }
+}
+
+#[test]
+fn expired_preview_is_refused_at_apply() {
+    let fixture = Fixture::new(&[]);
+    let id = fixture.preview_id(&["main.rs"]);
+    let path = fixture
+        .root
+        .path()
+        .join(format!("state/lspctl/mutation-v1/previews/{id}.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(record["expiresUnixSeconds"].is_i64());
+    record["expiresUnixSeconds"] = json!(1);
+    fs::write(&path, record.to_string()).unwrap();
+
+    let output = fixture.call_in(&fixture.workspace, &json!({"call": "apply", "id": id}));
+    let failure: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failure["code"], "preview_unknown", "{failure}");
+    assert_eq!(fixture.read("main.rs"), TEXT);
+    assert!(!path.exists(), "an expired Preview is not kept");
 }
