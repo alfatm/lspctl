@@ -1,5 +1,5 @@
 //! The smallest program that embeds lspctl:
-//! `embedded [--unregistered | --declaration | --implementation] WORKSPACE FILE`.
+//! `embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing] WORKSPACE FILE`.
 //!
 //! `embedded --call WORKSPACE REQUEST` makes the one guarded or record call the JSON names.
 
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
         [_, name, workspace, file] => query(name.to_str().unwrap_or_default(), workspace, file),
         _ => {
             eprintln!(
-                "usage: embedded [--unregistered | --declaration | --implementation] WORKSPACE FILE"
+                "usage: embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing] WORKSPACE FILE"
             );
             eprintln!("       embedded --call WORKSPACE REQUEST");
             return ExitCode::from(2);
@@ -61,6 +61,15 @@ fn query(name: &str, workspace: &OsString, file: &OsString) -> Result<Value, Fai
     let answer = match name {
         "--declaration" => backend.declaration(file, start),
         "--implementation" => backend.implementation(file, start),
+        "--incoming" | "--outgoing" => {
+            let items = backend.call_hierarchy(file, start)?;
+            let item = &items.result[0];
+            if name == "--incoming" {
+                backend.incoming_calls(file, item)
+            } else {
+                backend.outgoing_calls(file, item)
+            }
+        }
         _ => backend.document_symbols(file),
     }?;
     let digest = answer

@@ -30,6 +30,7 @@ Owner that is already running.
 | Relative file | resolved against the Workspace, not the current directory |
 | Threads | calls block; do not make them inside an async runtime |
 | `setup` | judges every declared server as a query would (executable, Trust) and starts none |
+| `incoming_calls`, `outgoing_calls` | take an item as an earlier answer gave it, with its file. It holds positions in that file: compare the digests in the `Evidence` of both answers, because lspctl does not notice an item that has gone stale |
 | Edits | `preview_edit` and `rename` create a guarded Preview; `apply` writes it |
 | Empty result | check `Evidence.progress`: a server that is still indexing answers an empty list with success |
 | The server's own state | `Evidence.server_status`, from servers that send `experimental/serverStatus` as rust-analyzer does: until it is `quiescent` it is still loading, also while no progress runs; with health `error` it may not have loaded the project at all, and answers empty lists with success |

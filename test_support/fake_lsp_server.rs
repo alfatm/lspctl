@@ -175,6 +175,7 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                         "definitionProvider": true,
                         "implementationProvider": true,
                         "referencesProvider": true,
+                        "callHierarchyProvider": true,
                         "hoverProvider": true,
                         "documentSymbolProvider": true,
                         "workspaceSymbolProvider": true,
@@ -217,6 +218,26 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     "range": {"start": start, "end": start}
                 });
                 if result(&mut output, &message, location, scenario).is_err() {
+                    return ExitCode::from(1);
+                }
+            }
+            // The calls name the file only when the item came back as it was given.
+            Some("textDocument/prepareCallHierarchy") => {
+                let uri = &message["params"]["textDocument"]["uri"];
+                let items = json!([{"name": "example", "uri": uri, "data": "kept"}]);
+                if result(&mut output, &message, items, scenario).is_err() {
+                    return ExitCode::from(1);
+                }
+            }
+            Some(method @ ("callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls")) => {
+                let item = &message["params"]["item"];
+                let end = if method.ends_with("incomingCalls") {
+                    "from"
+                } else {
+                    "to"
+                };
+                let calls = json!([{end: item, "fromRanges": []}]);
+                if result(&mut output, &message, calls, scenario).is_err() {
                     return ExitCode::from(1);
                 }
             }

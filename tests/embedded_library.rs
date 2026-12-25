@@ -146,6 +146,23 @@ fn navigation_is_refused_only_without_its_provider() {
 }
 
 #[test]
+fn a_call_hierarchy_item_goes_back_to_the_server_as_it_came() {
+    let fixture = Fixture::new();
+    let uri = format!(
+        "file://{}/main.rs",
+        fixture.workspace.canonicalize().unwrap().display()
+    );
+    let item = json!({"name": "example", "uri": uri, "data": "kept"});
+
+    for (flag, end) in [("--incoming", "from"), ("--outgoing", "to")] {
+        let calls = success(fixture.embedded(&[flag, "main.rs"]));
+        assert_eq!(calls["result"], json!([{end: item, "fromRanges": []}]));
+        // The file of the item was shown, so its bytes can be compared.
+        assert!(calls["digest"].is_string());
+    }
+}
+
+#[test]
 fn build_info_agrees_with_the_version_command() {
     let output = Command::new(env!("CARGO_BIN_EXE_lspctl"))
         .arg("version")

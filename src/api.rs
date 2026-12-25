@@ -275,6 +275,21 @@ impl Backend {
         self.query("references", options)
     }
 
+    /// The `CallHierarchyItem`s of the name at a place; none where no function stands.
+    pub fn call_hierarchy(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
+        self.query("prepare-call-hierarchy", self.position_options(file, at))
+    }
+
+    /// Who calls `item`, which is one of an earlier answer, unchanged. `file` is the one it is in.
+    pub fn incoming_calls(&self, file: &Path, item: &Value) -> Result<QueryResult, Failure> {
+        self.query("incoming-calls", self.item_options(file, item))
+    }
+
+    /// What `item` calls; see `incoming_calls`.
+    pub fn outgoing_calls(&self, file: &Path, item: &Value) -> Result<QueryResult, Failure> {
+        self.query("outgoing-calls", self.item_options(file, item))
+    }
+
     pub fn document_diagnostics(&self, file: &Path) -> Result<QueryResult, Failure> {
         self.query("document-diagnostics", vec![self.file_option(file)])
     }
@@ -359,6 +374,13 @@ impl Backend {
             self.file_option(file),
             ("--line", at.line.to_string().into()),
             ("--column", at.column.to_string().into()),
+        ]
+    }
+
+    fn item_options(&self, file: &Path, item: &Value) -> Vec<(&'static str, OsString)> {
+        vec![
+            self.file_option(file),
+            ("--item-json", item.to_string().into()),
         ]
     }
 

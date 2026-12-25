@@ -31,6 +31,9 @@ pub(crate) enum QueryCommand {
     TypeDefinition,
     Implementation,
     References,
+    PrepareCallHierarchy,
+    IncomingCalls,
+    OutgoingCalls,
     Hover,
     DocumentSymbols,
     WorkspaceSymbols,
@@ -55,6 +58,9 @@ impl QueryCommand {
             Self::TypeDefinition => "type-definition",
             Self::Implementation => "implementation",
             Self::References => "references",
+            Self::PrepareCallHierarchy => "prepare-call-hierarchy",
+            Self::IncomingCalls => "incoming-calls",
+            Self::OutgoingCalls => "outgoing-calls",
             Self::Hover => "hover",
             Self::DocumentSymbols => "document-symbols",
             Self::WorkspaceSymbols => "workspace-symbols",
@@ -79,6 +85,9 @@ impl QueryCommand {
             [name] if name == "type-definition" => Self::TypeDefinition,
             [name] if name == "implementation" => Self::Implementation,
             [name] if name == "references" => Self::References,
+            [name] if name == "prepare-call-hierarchy" => Self::PrepareCallHierarchy,
+            [name] if name == "incoming-calls" => Self::IncomingCalls,
+            [name] if name == "outgoing-calls" => Self::OutgoingCalls,
             [name] if name == "hover" => Self::Hover,
             [name] if name == "document-symbols" => Self::DocumentSymbols,
             [name] if name == "workspace-symbols" => Self::WorkspaceSymbols,
@@ -104,6 +113,9 @@ impl QueryCommand {
             Self::TypeDefinition => "textDocument/typeDefinition",
             Self::Implementation => "textDocument/implementation",
             Self::References => "textDocument/references",
+            Self::PrepareCallHierarchy => "textDocument/prepareCallHierarchy",
+            Self::IncomingCalls => "callHierarchy/incomingCalls",
+            Self::OutgoingCalls => "callHierarchy/outgoingCalls",
             Self::Hover => "textDocument/hover",
             Self::DocumentSymbols => "textDocument/documentSymbol",
             Self::WorkspaceSymbols => "workspace/symbol",
@@ -131,6 +143,9 @@ impl QueryCommand {
                 ProviderRequirement::new("implementation", "implementationProvider")
             }
             Self::References => ProviderRequirement::new("references", "referencesProvider"),
+            Self::PrepareCallHierarchy | Self::IncomingCalls | Self::OutgoingCalls => {
+                ProviderRequirement::new("callHierarchy", "callHierarchyProvider")
+            }
             Self::Hover => ProviderRequirement::new("hover", "hoverProvider"),
             Self::DocumentSymbols => {
                 ProviderRequirement::new("documentSymbols", "documentSymbolProvider")
@@ -655,6 +670,7 @@ pub(crate) fn compose(
         | QueryCommand::Declaration
         | QueryCommand::TypeDefinition
         | QueryCommand::Implementation
+        | QueryCommand::PrepareCallHierarchy
         | QueryCommand::Hover
         | QueryCommand::PrepareRename => {
             let document = required_document(document)?;
@@ -663,6 +679,18 @@ pub(crate) fn compose(
                 document,
                 Some(position_params(invocation, document, encoding)?),
             ))
+        }
+        QueryCommand::IncomingCalls | QueryCommand::OutgoingCalls => {
+            let item = object_json_input(
+                invocation,
+                "--item-json",
+                "--item-file",
+                "CallHierarchyItem",
+            )?;
+            let mut request = request(command.method().unwrap(), json!({"item": item}));
+            let document = required_document(document)?;
+            request.synchronized_files.push(document.path.clone());
+            Some(request)
         }
         QueryCommand::References => {
             let document = required_document(document)?;
@@ -729,6 +757,9 @@ pub(crate) fn compose(
                 | QueryCommand::TypeDefinition
                 | QueryCommand::Implementation
                 | QueryCommand::References
+                | QueryCommand::PrepareCallHierarchy
+                | QueryCommand::IncomingCalls
+                | QueryCommand::OutgoingCalls
                 | QueryCommand::Hover
                 | QueryCommand::PrepareRename
                 | QueryCommand::Rename
@@ -1508,6 +1539,9 @@ pub(crate) fn normalize_named_result(
             };
         }
         QueryCommand::References
+        | QueryCommand::PrepareCallHierarchy
+        | QueryCommand::IncomingCalls
+        | QueryCommand::OutgoingCalls
         | QueryCommand::DocumentSymbols
         | QueryCommand::WorkspaceSymbols
         | QueryCommand::CodeActions
@@ -1688,12 +1722,36 @@ fn canonicalize_result_uris(
                     )?;
                 }
             }
-            QueryCommand::References => canonicalize_uri_field(
-                item,
-                "uri",
-                command.method().unwrap(),
-                &format!("$[{index}].uri"),
-            )?,
+            QueryCommand::IncomingCalls | QueryCommand::OutgoingCalls => {
+                let end = if command == QueryCommand::IncomingCalls {
+                    "from"
+                } else {
+                    "to"
+                };
+                let json_path = format!("$[{index}].{end}");
+                let called = item.get_mut(end).filter(|called| called.is_object());
+                let Some(called) = called else {
+                    return Err(invalid_result(
+                        command.method().unwrap(),
+                        "a CallHierarchyItem object",
+                        &json_path,
+                    ));
+                };
+                canonicalize_uri_field(
+                    called,
+                    "uri",
+                    command.method().unwrap(),
+                    &format!("{json_path}.uri"),
+                )?;
+            }
+            QueryCommand::References | QueryCommand::PrepareCallHierarchy => {
+                canonicalize_uri_field(
+                    item,
+                    "uri",
+                    command.method().unwrap(),
+                    &format!("$[{index}].uri"),
+                )?
+            }
             QueryCommand::DocumentSymbols | QueryCommand::WorkspaceSymbols => {
                 if let Some(location) = item.get_mut("location") {
                     canonicalize_uri_field(
@@ -2143,6 +2201,7 @@ fn has_source_position(command: QueryCommand) -> bool {
             | QueryCommand::TypeDefinition
             | QueryCommand::Implementation
             | QueryCommand::References
+            | QueryCommand::PrepareCallHierarchy
             | QueryCommand::Hover
             | QueryCommand::PrepareRename
             | QueryCommand::Rename

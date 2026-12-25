@@ -52,6 +52,7 @@ pub(crate) fn normalize_initialize_result(
         ("typeDefinition", "typeDefinitionProvider"),
         ("implementation", "implementationProvider"),
         ("references", "referencesProvider"),
+        ("callHierarchy", "callHierarchyProvider"),
         ("documentSymbols", "documentSymbolProvider"),
         ("workspaceSymbols", "workspaceSymbolProvider"),
         ("formatting", "documentFormattingProvider"),
