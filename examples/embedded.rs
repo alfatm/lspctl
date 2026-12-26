@@ -1,5 +1,5 @@
 //! The smallest program that embeds lspctl:
-//! `embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing | --action] WORKSPACE FILE`.
+//! `embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing | --action | --execute] WORKSPACE FILE`.
 //!
 //! `embedded --call WORKSPACE REQUEST` makes the one guarded or record call the JSON names.
 
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
         [_, name, workspace, file] => query(name.to_str().unwrap_or_default(), workspace, file),
         _ => {
             eprintln!(
-                "usage: embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing | --action] WORKSPACE FILE"
+                "usage: embedded [--unregistered | --declaration | --implementation | --incoming | --outgoing | --action | --execute] WORKSPACE FILE"
             );
             eprintln!("       embedded --call WORKSPACE REQUEST");
             return ExitCode::from(2);
@@ -75,6 +75,10 @@ fn query(name: &str, workspace: &OsString, file: &OsString) -> Result<Value, Fai
             let context = json!({"diagnostics": [], "only": ["quickfix"]});
             let actions = backend.code_actions(file, range, &context, 100)?;
             backend.resolve_code_action(file, &actions.result[0])
+        }
+        "--execute" => {
+            let uri = &backend.document_symbols(file)?.evidence.documents[0].uri;
+            backend.execute_command("fixture.run", &[json!(uri)])
         }
         _ => backend.document_symbols(file),
     }?;

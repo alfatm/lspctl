@@ -422,3 +422,15 @@ fn setup_judges_every_server_and_starts_none() {
     );
     assert!(!fixture.root.path().join("state/lspctl/owners").exists());
 }
+
+#[test]
+fn a_command_gets_its_arguments_and_the_edit_it_sends_back_is_refused() {
+    let fixture = Fixture::new();
+
+    let answer = success(fixture.embedded(&["--execute", "main.rs"]));
+
+    // The server sends an edit only when it was given a file.
+    assert_eq!(answer["result"], json!({"callbackApplied": false}));
+    let text = fs::read_to_string(fixture.workspace.join("main.rs")).unwrap();
+    assert_eq!(text, "fn example() {}\n");
+}

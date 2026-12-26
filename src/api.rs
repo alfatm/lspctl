@@ -364,6 +364,23 @@ impl Backend {
         )
     }
 
+    /// Runs a command that the server offers. Edits that it sends back are refused, but nobody knows what
+    /// it does itself: only for a command that is known to change no file.
+    pub fn execute_command(
+        &self,
+        command: &str,
+        arguments: &[Value],
+    ) -> Result<QueryResult, Failure> {
+        let arguments = Value::from(arguments).to_string();
+        self.query(
+            "execute-command",
+            vec![
+                ("--command", command.into()),
+                ("--arguments-json", arguments.into()),
+            ],
+        )
+    }
+
     pub fn document_diagnostics(&self, file: &Path) -> Result<QueryResult, Failure> {
         self.query("document-diagnostics", vec![self.file_option(file)])
     }
