@@ -644,6 +644,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "lspctl"
+version = "0.1.5"
+dependencies = [
+ "async-lsp",
+ "atomic-write-file",
+ "cap-fs-ext",
+ "cap-std",
+ "clap",
+ "directories",
+ "dunce",
+ "getrandom",
+ "hex",
+ "libc",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "toml",
+ "tower-service",
+ "url",
+ "which",
+ "windows-sys 0.101.0",
+ "xattr",
+]
+
+[[package]]
 name = "maybe-owned"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -801,37 +832,6 @@ checksum = "2fc84bf7e9aa16c4f2c758f27412dc9841341e16aa682d9c7ac308fe3ee12056"
 dependencies = [
  "once_cell",
  "rustix",
-]
-
-[[package]]
-name = "scia-lspctl"
-version = "0.2.0"
-dependencies = [
- "async-lsp",
- "atomic-write-file",
- "cap-fs-ext",
- "cap-std",
- "clap",
- "directories",
- "dunce",
- "getrandom",
- "hex",
- "libc",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tempfile",
- "thiserror",
- "time",
- "tokio",
- "toml",
- "tower-service",
- "url",
- "which",
- "windows-sys 0.101.0",
- "xattr",
 ]
 
 [[package]]

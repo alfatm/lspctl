@@ -1,13 +1,13 @@
 [package]
-name = "scia-lspctl"
-version = "0.2.0"
+name = "lspctl"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.89"
 default-run = "lspctl"
-description = "The fork of lspctl that scia embeds: a client for Language Server Protocol servers"
-repository = "https://github.com/alfatm/lspctl"
+description = "Agent-facing command-line client for Language Server Protocol servers"
+repository = "https://github.com/spiritledsoftware/lspctl"
 license = "MIT OR Apache-2.0"
-readme = "CRATE.md"
+readme = "README.md"
 keywords = ["lsp", "cli", "language-server", "ai-agents", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
 exclude = [
@@ -66,13 +66,6 @@ windows-sys = { version = "0.101", features = [
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
-
-[lib]
-name = "lspctl"
-
-[[bin]]
-name = "lspctl"
-path = "src/main.rs"
 
 [[bin]]
 name = "lspctl-fake-server"
