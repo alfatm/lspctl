@@ -6,6 +6,7 @@ use std::{
     process::{Command, Output},
 };
 
+use lspctl::MAX_PLACES;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -54,12 +55,33 @@ impl Fixture {
             .unwrap()
     }
 
+    fn configure(&self, more: &str) {
+        let path = self.root.path().join("config/lspctl/config.toml");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(path, text + more).unwrap();
+    }
+
+    /// The Owner that runs, by its generation.
+    fn generation(&self) -> Value {
+        let endpoint = fs::read(&self.endpoints()[0]).unwrap();
+        let endpoint: Value = serde_json::from_slice(&endpoint).unwrap();
+        endpoint["ownerGeneration"].clone()
+    }
+
     /// `places` are files with a line and a column.
     fn definitions(&self, places: &[(&str, u32, u32)]) -> Output {
+        self.definitions_within(places, 30_000)
+    }
+
+    fn definitions_within(&self, places: &[(&str, u32, u32)], milliseconds: u64) -> Output {
         let places = places
             .iter()
             .map(|(file, line, column)| json!({"file": file, "line": line, "column": column}));
-        let request = json!({"call": "definitions", "places": places.collect::<Vec<_>>()});
+        let request = json!({
+            "call": "definitions",
+            "places": places.collect::<Vec<_>>(),
+            "timeMs": milliseconds
+        });
         self.command(&embedded_executable())
             .arg("--call")
             .arg(&self.workspace)
@@ -195,30 +217,73 @@ fn each_of_many_places_has_its_own_answer() {
 
 /// Else a late answer to one of them would come to the Owner as that to an unknown request.
 #[test]
-fn many_places_that_time_out_are_all_cancelled() {
+fn a_place_without_an_answer_in_time_is_cancelled_and_the_others_are_kept() {
     let fixture = Fixture::new();
-    let configuration = fixture.root.path().join("config/lspctl/config.toml");
-    let text = fs::read_to_string(&configuration).unwrap();
-    fs::write(
-        &configuration,
-        format!("{text}request_timeout = \"300ms\"\n"),
-    )
-    .unwrap();
     fs::write(fixture.workspace.join("main.rs"), "\n\n\n").unwrap();
 
-    let late = fixture.definitions(&[("main.rs", 1, 0), ("main.rs", 0, 0), ("main.rs", 1, 0)]);
+    let held = [("main.rs", 1, 0), ("main.rs", 0, 0), ("main.rs", 1, 0)];
+    let late = success(fixture.definitions_within(&held, 300));
 
-    let late: Value = serde_json::from_slice(&late.stdout).unwrap();
-    assert_eq!(late["code"], "request_timeout");
-    let generation = |path: &PathBuf| -> Value {
-        let endpoint: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        endpoint["ownerGeneration"].clone()
-    };
-    let before = generation(&fixture.endpoints()[0]);
+    assert_eq!(late, json!(["request_timeout", [], "request_timeout"]));
+    let before = fixture.generation();
     let answers = success(fixture.definitions(&[("main.rs", 2, 0)]));
     assert_eq!(answers.as_array().unwrap().len(), 1);
     assert_eq!(answers[0].as_array().unwrap().len(), 1);
-    assert_eq!(generation(&fixture.endpoints()[0]), before);
+    assert_eq!(fixture.generation(), before);
+}
+
+#[test]
+fn an_oversized_answer_fails_its_place_and_keeps_the_others_and_the_owner() {
+    let fixture = Fixture::new();
+    fixture.configure("[protocol]\nmax_message_bytes = 1048576\n");
+    fs::write(fixture.workspace.join("main.rs"), "\n\n\n\n\n").unwrap();
+
+    // As the last one too, when it completes the batch.
+    for places in [[0, 4, 0], [0, 0, 4]] {
+        let places = places.map(|line| ("main.rs", line, 0));
+        let answers = success(fixture.definitions(&places));
+        let expected = places.map(|(_, line, _)| match line {
+            4 => json!("inbound_message_too_large"),
+            _ => json!([]),
+        });
+        assert_eq!(answers, json!(expected));
+        let owner = fixture.generation();
+        success(fixture.definitions(&[("main.rs", 0, 0)]));
+        assert_eq!(fixture.generation(), owner);
+    }
+}
+
+/// The answers to a full batch are as many as the frames that the server may send at such a time.
+#[test]
+fn a_full_batch_is_answered_while_a_request_of_the_server_is_processed() {
+    let fixture = Fixture::new();
+    fs::write(fixture.workspace.join("main.rs"), "\n\n  \n").unwrap();
+    let mut places = vec![("main.rs", 1, 0); MAX_PLACES - 1];
+    places.push(("main.rs", 2, 1));
+
+    for _ in 0..20 {
+        let answers = success(fixture.definitions(&places));
+        let answers = answers.as_array().unwrap();
+        assert!(answers.iter().all(Value::is_array), "{answers:?}");
+    }
+}
+
+/// Such a server stops reading once its own messages are not read.
+#[test]
+fn many_large_files_are_opened_in_a_server_that_writes_about_each() {
+    let fixture = Fixture::new();
+    let text = format!("// noisy // noisy\n{}", "x".repeat(20 * 1024));
+    let names: Vec<_> = (0..MAX_PLACES)
+        .map(|index| format!("file{index}.rs"))
+        .collect();
+    for name in &names {
+        fs::write(fixture.workspace.join(name), &text).unwrap();
+    }
+
+    let places: Vec<_> = names.iter().map(|name| (name.as_str(), 0, 0)).collect();
+    let answers = success(fixture.definitions_within(&places, 10_000));
+
+    assert_eq!(answers, json!(vec![json!([]); MAX_PLACES]));
 }
 
 #[test]

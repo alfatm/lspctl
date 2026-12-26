@@ -52,6 +52,11 @@ const TRACE_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 const SERVER_STDERR_TAIL_BYTES: usize = 64 * 1024;
 const OWNER_RESPONSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVER_REQUEST_LIMIT: usize = 64;
+/// The answers to a whole batch may come while one request of the server is processed.
+const DRAINED_FRAME_LIMIT: usize = SERVER_REQUEST_LIMIT + crate::MAX_PLACES;
+/// How many Documents of a batch are sent before the frames of the server are taken. One that writes
+/// about each Document and is not read stops reading too.
+const DOCUMENTS_AT_ONCE: usize = 8;
 const SERVER_STATUS_MESSAGE_CHARACTERS: usize = 2000;
 /// Notifications that carry no state lspctl keeps, so that one of them can be lost.
 const STATELESS_NOTIFICATIONS: [&str; 4] = [
@@ -143,20 +148,26 @@ struct Batch {
 }
 
 impl Batch {
-    /// Takes the answer to one of the requests, and says whether all have theirs.
-    fn settle(&mut self, id: i64, message: &Value) -> Result<bool, String> {
-        let answer = if let Some(error) = message.get("error") {
-            json!({"error": server_error_failure(error)})
-        } else if let Some(result) = message.get("result") {
-            json!({"result": result})
-        } else {
-            return Err("A JSON-RPC response omitted both result and error".to_owned());
-        };
+    /// Takes the answer to one of the requests. The last one gives the answers to all.
+    fn settle(&mut self, id: i64, answer: Value) -> Option<Value> {
         if let Some(index) = self.waiting.remove(&id) {
             self.answers[index] = answer;
         }
-        Ok(self.waiting.is_empty())
+        let complete = self.waiting.is_empty();
+        complete.then(|| Value::Array(std::mem::take(&mut self.answers)))
     }
+}
+
+/// The batch that one of the unanswered requests belongs to, with the identifier of its query.
+fn batch_of(
+    active: &mut BTreeMap<i64, ActiveQuery>,
+    request: i64,
+) -> Option<(i64, &mut ActiveQuery)> {
+    let mut queries = active.iter_mut();
+    queries.find_map(|(id, query)| {
+        let batch = query.batch.as_ref()?;
+        batch.waiting.contains_key(&request).then_some((*id, query))
+    })
 }
 
 struct QueryCancellation {
@@ -1128,7 +1139,26 @@ impl LspRuntime {
             wait_for_owner_response_flush(delivered).await;
             return;
         }
-        if let Err(failure) = self.synchronize_documents(&documents, deadline).await {
+        let mut synchronized = Ok(());
+        for (sent, some) in documents.chunks(DOCUMENTS_AT_ONCE).enumerate() {
+            if sent > 0 {
+                let drained = self.drain_and_resume_reader_frames(active, deadline).await;
+                if let Err(error) = drained {
+                    self.fatal_transport_failure
+                        .get_or_insert_with(|| protocol_failure(error));
+                    let failure = self.fatal_transport_failure.clone();
+                    let failure = failure.unwrap_or_default();
+                    let _ = response.send(OwnerResponse::failure(owner_generation, failure));
+                    wait_for_owner_response_flush(delivered).await;
+                    return;
+                }
+            }
+            synchronized = self.synchronize_documents(some, deadline).await;
+            if synchronized.is_err() {
+                break;
+            }
+        }
+        if let Err(failure) = synchronized {
             let _ = response.send(OwnerResponse::failure(
                 owner_generation,
                 contract_failure_value(failure),
@@ -1279,98 +1309,31 @@ impl LspRuntime {
                 );
             }
         }
-        let mut message = frame.message;
+        let message = frame.message;
         if message.get("method").is_none() && message.get("id").is_some() {
-            let mut id = message.get("id").and_then(Value::as_i64).ok_or_else(|| {
+            let id = message.get("id").and_then(Value::as_i64).ok_or_else(|| {
                 "The server returned a response with a non-integer identifier".to_owned()
             })?;
-            for (query_id, query) in active.iter_mut() {
-                let Some(batch) = &mut query.batch else {
-                    continue;
+            if batch_of(active, id).is_some() {
+                let answer = if let Some(error) = message.get("error") {
+                    json!({"error": server_error_failure(error)})
+                } else if let Some(result) = message.get("result") {
+                    json!({"result": result})
+                } else {
+                    return Err("A JSON-RPC response omitted both result and error".to_owned());
                 };
-                if !batch.waiting.contains_key(&id) {
-                    continue;
-                }
-                let complete = batch.settle(id, &message)?;
-                if !complete {
-                    return Ok(());
-                }
-                message = json!({"result": std::mem::take(&mut batch.answers)});
-                id = *query_id;
-                break;
+                return self
+                    .settle_in_batch(owner_generation, id, answer, active, deadline)
+                    .await;
             }
-            let Some(mut query) = active.remove(&id) else {
+            let Some(query) = active.remove(&id) else {
                 return Err(
                     "The server returned an unknown or duplicate response identifier".to_owned(),
                 );
             };
-            let response = if let Some(cancellation) = query.cancellation.take() {
-                let mut failure = cancellation.failure;
-                attach_dispatch_evidence(&mut failure, &mut query);
-                OwnerResponse::failure(owner_generation, failure)
-            } else if let Some(error) = message.get("error") {
-                let mut failure = server_error_failure(error);
-                attach_dispatch_evidence(&mut failure, &mut query);
-                OwnerResponse::failure(owner_generation, failure)
-            } else if message.get("result").is_some() {
-                let result = message.get("result").cloned().unwrap_or(Value::Null);
-                match self
-                    .validate_documents_after_query(
-                        &query.requested_documents,
-                        &query.validated_documents,
-                        &result,
-                        query.raw_request,
-                        deadline,
-                    )
-                    .await
-                {
-                    Ok((changed, failures)) => {
-                        self.record_pull_diagnostics(
-                            &query.method,
-                            query.params.as_ref(),
-                            &result,
-                            &query.partial_chunks,
-                        );
-                        query.synchronization["postResponseChanged"] = Value::Array(changed);
-                        if let Some(reported) = query.synchronization["failures"].as_array_mut() {
-                            reported.extend(failures.iter().map(contract_failure_ref_value));
-                        }
-                        let mut output = json!({
-                            "result": result,
-                            "partialResults": query.partial_chunks,
-                            "applyEditLedger": query.apply_edit_ledger,
-                            "serverProgress": self.progress.values().collect::<Vec<_>>(),
-                            "synchronization": query.synchronization,
-                            "positionEncoding": self.negotiated.position_encoding.name(),
-                            "textSynchronization": match self.negotiated.text_synchronization {
-                                crate::workspace::TextSynchronization::None => "none",
-                                crate::workspace::TextSynchronization::OpenClose => "open_close",
-                            }
-                        });
-                        if let Some(status) = &self.server_status {
-                            output["serverStatus"] = status.clone();
-                        }
-                        if let Some(trace) = query.trace {
-                            output["trace"] = trace.render();
-                        }
-                        OwnerResponse::success(owner_generation, output)
-                    }
-                    Err(failure) => {
-                        let mut failure = contract_failure_value(failure);
-                        attach_dispatch_evidence(&mut failure, &mut query);
-                        OwnerResponse::failure(owner_generation, failure)
-                    }
-                }
-            } else {
-                return Err("A JSON-RPC response omitted both result and error".to_owned());
-            };
-            if let Some(sender) = query.response.take() {
-                let _ = sender.send(response);
-            }
-            if let Some(delivered) = query.delivered.take() {
-                wait_for_owner_response_flush(delivered).await;
-            }
-            return Ok(());
+            return self
+                .complete_query(owner_generation, query, &message, deadline)
+                .await;
         }
 
         if message.get("id").is_some() && message.get("method").is_some() {
@@ -1445,6 +1408,112 @@ impl LspRuntime {
         Err("Malformed JSON-RPC routing".to_owned())
     }
 
+    /// Checks the Documents and tells the caller.
+    async fn complete_query(
+        &mut self,
+        owner_generation: &str,
+        mut query: ActiveQuery,
+        message: &Value,
+        deadline: TokioInstant,
+    ) -> Result<(), String> {
+        let response = if let Some(cancellation) = query.cancellation.take() {
+            let mut failure = cancellation.failure;
+            attach_dispatch_evidence(&mut failure, &mut query);
+            OwnerResponse::failure(owner_generation, failure)
+        } else if let Some(error) = message.get("error") {
+            let mut failure = server_error_failure(error);
+            attach_dispatch_evidence(&mut failure, &mut query);
+            OwnerResponse::failure(owner_generation, failure)
+        } else if message.get("result").is_some() {
+            let result = message.get("result").cloned().unwrap_or(Value::Null);
+            match self
+                .validate_documents_after_query(
+                    &query.requested_documents,
+                    &query.validated_documents,
+                    &result,
+                    query.raw_request,
+                    deadline,
+                )
+                .await
+            {
+                Ok((changed, failures)) => {
+                    self.record_pull_diagnostics(
+                        &query.method,
+                        query.params.as_ref(),
+                        &result,
+                        &query.partial_chunks,
+                    );
+                    query.synchronization["postResponseChanged"] = Value::Array(changed);
+                    if let Some(reported) = query.synchronization["failures"].as_array_mut() {
+                        reported.extend(failures.iter().map(contract_failure_ref_value));
+                    }
+                    let mut output = json!({
+                        "result": result,
+                        "partialResults": query.partial_chunks,
+                        "applyEditLedger": query.apply_edit_ledger,
+                        "serverProgress": self.progress.values().collect::<Vec<_>>(),
+                        "synchronization": query.synchronization,
+                        "positionEncoding": self.negotiated.position_encoding.name(),
+                        "textSynchronization": match self.negotiated.text_synchronization {
+                            crate::workspace::TextSynchronization::None => "none",
+                            crate::workspace::TextSynchronization::OpenClose => "open_close",
+                        }
+                    });
+                    if let Some(status) = &self.server_status {
+                        output["serverStatus"] = status.clone();
+                    }
+                    if let Some(trace) = query.trace {
+                        output["trace"] = trace.render();
+                    }
+                    OwnerResponse::success(owner_generation, output)
+                }
+                Err(failure) => {
+                    let mut failure = contract_failure_value(failure);
+                    attach_dispatch_evidence(&mut failure, &mut query);
+                    OwnerResponse::failure(owner_generation, failure)
+                }
+            }
+        } else {
+            return Err("A JSON-RPC response omitted both result and error".to_owned());
+        };
+        if let Some(sender) = query.response.take() {
+            let _ = sender.send(response);
+        }
+        if let Some(delivered) = query.delivered.take() {
+            wait_for_owner_response_flush(delivered).await;
+        }
+        Ok(())
+    }
+
+    /// Takes the answer to one request of a batch, and completes the query with the last one. After a
+    /// timeout an error only says that the request was cancelled; the answers that came are kept.
+    async fn settle_in_batch(
+        &mut self,
+        owner_generation: &str,
+        request: i64,
+        mut answer: Value,
+        active: &mut BTreeMap<i64, ActiveQuery>,
+        deadline: TokioInstant,
+    ) -> Result<(), String> {
+        let Some((id, query)) = batch_of(active, request) else {
+            return Ok(());
+        };
+        if let Some(cancellation) = &query.cancellation
+            && answer.get("error").is_some()
+        {
+            answer = json!({"error": cancellation.failure});
+        }
+        let batch = query.batch.as_mut().unwrap();
+        let Some(answers) = batch.settle(request, answer) else {
+            return Ok(());
+        };
+        let mut query = active.remove(&id).unwrap();
+        query.cancellation = None;
+        let message = json!({"result": answers});
+        self.complete_query(owner_generation, query, &message, deadline)
+            .await
+    }
+
     /// Goes on only where the message is known to leave no state behind. Failing a query that was not
     /// answered instead would let the next one start while the server still works, and edits, for the
     /// failed one.
@@ -1457,6 +1526,14 @@ impl LspRuntime {
         deadline: TokioInstant,
     ) -> Result<(), String> {
         match message {
+            OversizedMessage::Response { id }
+                if id.as_i64().is_some_and(|id| batch_of(active, id).is_some()) =>
+            {
+                let request = id.as_i64().unwrap();
+                let answer = json!({"error": failure});
+                self.settle_in_batch(owner_generation, request, answer, active, deadline)
+                    .await
+            }
             OversizedMessage::Response { id } => {
                 let query = id.as_i64().and_then(|id| active.remove_entry(&id));
                 let Some((id, mut query)) = query else {
@@ -1615,7 +1692,7 @@ impl LspRuntime {
                     result.map_err(|_| "The LSP reader pump stopped before acknowledging drained frames".to_owned())?;
                     while let Ok(frame) = self.frames.as_mut().expect("ready Owners have an LSP reader pump").try_recv() {
                         drained = drained.saturating_add(1);
-                        if drained > SERVER_REQUEST_LIMIT {
+                        if drained > DRAINED_FRAME_LIMIT {
                             return Err("The server emitted too many frames while a request was being processed".to_owned());
                         }
                         self.handle_drained_reader_frame(frame, active, deadline).await?;
@@ -1625,7 +1702,7 @@ impl LspRuntime {
                 frame = self.frames.as_mut().expect("ready Owners have an LSP reader pump").recv() => {
                     let frame = frame.ok_or_else(|| "The LSP reader pump stopped while draining frames".to_owned())?;
                     drained = drained.saturating_add(1);
-                    if drained > SERVER_REQUEST_LIMIT {
+                    if drained > DRAINED_FRAME_LIMIT {
                         return Err("The server emitted too many frames while a request was being processed".to_owned());
                     }
                     self.handle_drained_reader_frame(frame, active, deadline).await?;

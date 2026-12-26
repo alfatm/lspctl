@@ -5,7 +5,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::{env, ffi::OsString, path::Path, process::ExitCode};
+use std::{env, ffi::OsString, path::Path, process::ExitCode, time::Duration};
 
 use lspctl::{
     Backend, DocumentEvidence, Evidence, ExpectedTarget, Failure, PositionEncoding, SourcePosition,
@@ -125,7 +125,8 @@ fn call(workspace: &OsString, request: &OsString) -> Result<Value, Failure> {
                 };
                 (Path::new(place["file"].as_str().unwrap()), at)
             });
-            let answers = backend.definitions(&places.collect::<Vec<_>>())?;
+            let time = Duration::from_millis(request["timeMs"].as_u64().unwrap());
+            let answers = backend.definitions(&places.collect::<Vec<_>>(), time)?;
             let answers = answers.into_iter().map(|answer| match answer {
                 Ok(answer) => answer,
                 Err(failure) => json!(failure.code),

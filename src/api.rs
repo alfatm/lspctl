@@ -249,10 +249,13 @@ impl Backend {
 
     /// `definition` for up to `MAX_PLACES` places at once, in their order. One round trip, one refresh
     /// of the open Documents and one check after the last answer serve all of them, so many places
-    /// cost little more than one. What is wrong with a single place fails that alone.
+    /// cost little more than one. What is wrong with a single place fails that alone, and so does a
+    /// place without an answer after `time`, or after the configured `request_timeout` if that is
+    /// shorter. Where no server was named, the file of the first place selects it.
     pub fn definitions(
         &self,
         places: &[(&Path, SourcePosition)],
+        time: Duration,
     ) -> Result<Vec<Result<Value, Failure>>, Failure> {
         if places.len() > MAX_PLACES {
             return Err(input_failure(&format!(
@@ -267,7 +270,7 @@ impl Backend {
             let file = self.workspace.join(file);
             (file, at.line, at.column)
         });
-        let answers = dispatch_definitions(&invocation, &places.collect::<Vec<_>>())?;
+        let answers = dispatch_definitions(&invocation, &places.collect::<Vec<_>>(), time)?;
         let answers = answers.into_iter();
         Ok(answers
             .map(|answer| answer.map_err(Failure::from))

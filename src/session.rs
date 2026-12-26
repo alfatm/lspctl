@@ -139,8 +139,9 @@ pub(crate) fn live_owner_generation(
 pub(crate) fn dispatch_definitions(
     invocation: &ParsedInvocation,
     places: &[(PathBuf, u32, u32)],
+    time: Duration,
 ) -> Result<Vec<Result<Value, QueryExecutionFailure>>, QueryExecutionFailure> {
-    run_async(query_definitions(invocation, places))
+    run_async(query_definitions(invocation, places, time))
 }
 
 /// The Owner that answers an invocation, and what it has agreed with its server.
@@ -235,6 +236,7 @@ fn answer_time(configuration: &LoadedConfiguration, request_timeout: Duration) -
 async fn query_definitions(
     invocation: &ParsedInvocation,
     places: &[(PathBuf, u32, u32)],
+    time: Duration,
 ) -> Result<Vec<Result<Value, QueryExecutionFailure>>, QueryExecutionFailure> {
     let connection = Connection::open(invocation).await?;
     let mut store = connection.document_store();
@@ -269,7 +271,7 @@ async fn query_definitions(
     if params.is_empty() {
         return Ok(answers.into_iter().flatten().collect());
     }
-    let request_timeout = connection.request_timeout();
+    let request_timeout = connection.request_timeout().min(time);
     let documents = documents.into_values().flatten();
     let request = OwnerRequest::Dispatch {
         method: QueryCommand::Definition.method().unwrap().to_owned(),
