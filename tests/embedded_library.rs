@@ -54,6 +54,20 @@ impl Fixture {
             .unwrap()
     }
 
+    /// `places` are files with a line and a column.
+    fn definitions(&self, places: &[(&str, u32, u32)]) -> Output {
+        let places = places
+            .iter()
+            .map(|(file, line, column)| json!({"file": file, "line": line, "column": column}));
+        let request = json!({"call": "definitions", "places": places.collect::<Vec<_>>()});
+        self.command(&embedded_executable())
+            .arg("--call")
+            .arg(&self.workspace)
+            .arg(request.to_string())
+            .output()
+            .unwrap()
+    }
+
     fn endpoints(&self) -> Vec<PathBuf> {
         fs::read_dir(self.root.path().join("state/lspctl/owners/endpoints"))
             .unwrap()
@@ -143,6 +157,68 @@ fn navigation_is_refused_only_without_its_provider() {
     assert_eq!(unsupported.status.code(), Some(1));
     let failure: Value = serde_json::from_slice(&unsupported.stdout).unwrap();
     assert_eq!(failure, json!({"code": "capability_unavailable"}));
+}
+
+/// The server answers them in another order, and refuses one.
+#[test]
+fn each_of_many_places_has_its_own_answer() {
+    let fixture = Fixture::new();
+    for file in ["main.rs", "other.rs"] {
+        fs::write(fixture.workspace.join(file), "\n🦀 f\n\n\n").unwrap();
+    }
+
+    let answers = success(fixture.definitions(&[
+        ("main.rs", 1, 2),
+        ("other.rs", 3, 0),
+        ("absent.rs", 0, 0),
+        ("main.rs", 9, 0),
+        ("other.rs", 2, 0),
+        ("main.rs", 0, 0),
+    ]));
+
+    let found = |file: &str, line: u32, character: u32| {
+        let root = fixture.workspace.canonicalize().unwrap();
+        let place = json!({"line": line, "character": character});
+        let uri = format!("file://{}/{file}", root.display());
+        json!([{"uri": uri, "range": {"start": place, "end": place}}])
+    };
+    let expected = json!([
+        found("main.rs", 1, 3),
+        "server_error",
+        "workspace_selection_failed",
+        "invalid_source_position",
+        found("other.rs", 2, 0),
+        [],
+    ]);
+    assert_eq!(answers, expected);
+}
+
+/// Else a late answer to one of them would come to the Owner as that to an unknown request.
+#[test]
+fn many_places_that_time_out_are_all_cancelled() {
+    let fixture = Fixture::new();
+    let configuration = fixture.root.path().join("config/lspctl/config.toml");
+    let text = fs::read_to_string(&configuration).unwrap();
+    fs::write(
+        &configuration,
+        format!("{text}request_timeout = \"300ms\"\n"),
+    )
+    .unwrap();
+    fs::write(fixture.workspace.join("main.rs"), "\n\n\n").unwrap();
+
+    let late = fixture.definitions(&[("main.rs", 1, 0), ("main.rs", 0, 0), ("main.rs", 1, 0)]);
+
+    let late: Value = serde_json::from_slice(&late.stdout).unwrap();
+    assert_eq!(late["code"], "request_timeout");
+    let generation = |path: &PathBuf| -> Value {
+        let endpoint: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        endpoint["ownerGeneration"].clone()
+    };
+    let before = generation(&fixture.endpoints()[0]);
+    let answers = success(fixture.definitions(&[("main.rs", 2, 0)]));
+    assert_eq!(answers.as_array().unwrap().len(), 1);
+    assert_eq!(answers[0].as_array().unwrap().len(), 1);
+    assert_eq!(generation(&fixture.endpoints()[0]), before);
 }
 
 #[test]

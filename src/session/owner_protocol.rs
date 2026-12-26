@@ -64,6 +64,10 @@ pub(crate) enum OwnerRequest {
         method: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         params: Option<Value>,
+        /// Instead of `params`: those of several requests of this method, sent to the server together.
+        /// The result is then a list with a `result` or an `error` for each.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        batch: Vec<Value>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         documents: Vec<OwnerDocumentInput>,
         refresh_open_documents: bool,

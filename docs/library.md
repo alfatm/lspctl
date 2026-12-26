@@ -31,6 +31,7 @@ Owner that is already running.
 | Threads | calls block; do not make them inside an async runtime |
 | `setup` | judges every declared server as a query would (executable, Trust) and starts none |
 | `incoming_calls`, `outgoing_calls` | take an item as an earlier answer gave it, with its file. It holds positions in that file: compare the digests in the `Evidence` of both answers, because lspctl does not notice an item that has gone stale |
+| `definitions` | asks about up to `MAX_PLACES` places at once, and answers each in its order. Every query reads all open files again before and after it, which is most of what a small one costs; here that is done once for all. A place that does not exist, or that the server refuses, fails alone; a file that changes meanwhile fails the whole call, because one check proves all answers |
 | `resolve_code_action` | takes an action as `code_actions` gave it, with its file, and answers with the action itself. It makes no Preview: give its `edit` to `preview_edit` with the `Evidence` of this answer. A `command` in it is not run |
 | Edits | `preview_edit` and `rename` create a guarded Preview; `apply` writes it |
 | Empty result | check `Evidence.progress`: a server that is still indexing answers an empty list with success |

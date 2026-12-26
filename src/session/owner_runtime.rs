@@ -131,6 +131,32 @@ struct ActiveQuery {
     apply_edit_ledger: Vec<Value>,
     preauthorized_usage: crate::mutation::PreauthorizedUsage,
     synchronization: Value,
+    batch: Option<Batch>,
+}
+
+/// Several requests of one query. The Documents are refreshed before the first and checked after the
+/// last answer, once for all.
+struct Batch {
+    /// The identifiers that have no answer yet, with their places in `answers`.
+    waiting: BTreeMap<i64, usize>,
+    answers: Vec<Value>,
+}
+
+impl Batch {
+    /// Takes the answer to one of the requests, and says whether all have theirs.
+    fn settle(&mut self, id: i64, message: &Value) -> Result<bool, String> {
+        let answer = if let Some(error) = message.get("error") {
+            json!({"error": server_error_failure(error)})
+        } else if let Some(result) = message.get("result") {
+            json!({"result": result})
+        } else {
+            return Err("A JSON-RPC response omitted both result and error".to_owned());
+        };
+        if let Some(index) = self.waiting.remove(&id) {
+            self.answers[index] = answer;
+        }
+        Ok(self.waiting.is_empty())
+    }
 }
 
 struct QueryCancellation {
@@ -585,11 +611,12 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                     OwnerRequest::Stop { force } => {
                         unreachable!("stop requests use the Owner control queue: force={force}");
                     }
-                    OwnerRequest::Dispatch { method, params, documents, refresh_open_documents, raw_request, request_timeout_ms, trace_protocol, apply_edits } => {
+                    OwnerRequest::Dispatch { method, params, batch, documents, refresh_open_documents, raw_request, request_timeout_ms, trace_protocol, apply_edits } => {
                         lsp.start_dispatch(
                             &bootstrap.owner_generation,
                             method,
                             params,
+                            batch,
                             documents,
                             refresh_open_documents,
                             raw_request,
@@ -1064,6 +1091,7 @@ impl LspRuntime {
         owner_generation: &str,
         method: String,
         params: Option<Value>,
+        batch: Vec<Value>,
         documents: Vec<OwnerDocumentInput>,
         refresh_open_documents: bool,
         raw_request: bool,
@@ -1110,30 +1138,67 @@ impl LspRuntime {
             }
             return;
         }
-        let validated_documents = if refresh_open_documents {
+        let mut validated_documents = if refresh_open_documents {
             self.open_document_inputs()
         } else {
             documents.clone()
         };
+        if !batch.is_empty() {
+            // Its last Documents may have closed the first ones, when only few may be open.
+            let open: BTreeSet<_> = validated_documents.iter().map(|open| &open.path).collect();
+            let closed = documents
+                .iter()
+                .filter(|document| !open.contains(&document.path));
+            let closed: Vec<_> = closed.cloned().collect();
+            validated_documents.extend(closed);
+        }
         let synchronization = self.synchronization_result(
             &method,
             &documents,
             refresh_open_documents,
             &refresh_failures,
         );
-        let id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+        // A batch as a whole has an identifier too, which no request carries.
+        let id = self.allocate_request_id();
         let request_params = params.clone();
-        let mut request = json!({"jsonrpc": "2.0", "id": id, "method": method});
-        if let Some(params) = params {
-            request["params"] = params;
-        }
-        let partial_token = request.pointer("/params/partialResultToken").cloned();
+        let partial_token = params
+            .as_ref()
+            .and_then(|params| params.get("partialResultToken"))
+            .cloned();
+        let batch = (!batch.is_empty()).then(|| {
+            let ids = batch.iter().map(|_| self.allocate_request_id());
+            (ids.collect::<Vec<_>>(), batch)
+        });
+        let requests = match &batch {
+            Some((ids, batch)) => ids
+                .iter()
+                .zip(batch)
+                .map(|(id, params)| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .collect(),
+            None => {
+                let mut request = json!({"jsonrpc": "2.0", "id": id, "method": method});
+                if let Some(params) = params {
+                    request["params"] = params;
+                }
+                vec![request]
+            }
+        };
         let mut trace = trace_protocol.then(|| self.startup_trace.take().unwrap_or_default());
-        if let Err(error) = self
-            .write_lsp_message_traced(&request, trace.as_mut(), deadline)
-            .await
-        {
+        let mut written = Ok(());
+        for (sent, request) in requests.iter().enumerate() {
+            written = self
+                .write_lsp_message_traced(request, trace.as_mut(), deadline)
+                .await;
+            if let Err(error) = &written {
+                if sent > 0 {
+                    // The server works on the first ones, and nobody will wait for their answers.
+                    self.fatal_transport_failure
+                        .get_or_insert_with(|| transport_failure(error));
+                }
+                break;
+            }
+        }
+        if let Err(error) = written {
             let mut failure = transport_failure(&error);
             attach_trace(&mut failure, trace);
             let _ = response.send(OwnerResponse::failure(owner_generation, failure));
@@ -1165,8 +1230,18 @@ impl LspRuntime {
                 apply_edit_ledger: Vec::new(),
                 preauthorized_usage: crate::mutation::PreauthorizedUsage::default(),
                 synchronization,
+                batch: batch.map(|(ids, batch)| Batch {
+                    answers: vec![Value::Null; batch.len()],
+                    waiting: ids.into_iter().zip(0..).collect(),
+                }),
             },
         );
+    }
+
+    fn allocate_request_id(&mut self) -> i64 {
+        let id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        id
     }
 
     async fn handle_concurrent_frame(
@@ -1204,11 +1279,26 @@ impl LspRuntime {
                 );
             }
         }
-        let message = frame.message;
+        let mut message = frame.message;
         if message.get("method").is_none() && message.get("id").is_some() {
-            let id = message.get("id").and_then(Value::as_i64).ok_or_else(|| {
+            let mut id = message.get("id").and_then(Value::as_i64).ok_or_else(|| {
                 "The server returned a response with a non-integer identifier".to_owned()
             })?;
+            for (query_id, query) in active.iter_mut() {
+                let Some(batch) = &mut query.batch else {
+                    continue;
+                };
+                if !batch.waiting.contains_key(&id) {
+                    continue;
+                }
+                let complete = batch.settle(id, &message)?;
+                if !complete {
+                    return Ok(());
+                }
+                message = json!({"result": std::mem::take(&mut batch.answers)});
+                id = *query_id;
+                break;
+            }
             let Some(mut query) = active.remove(&id) else {
                 return Err(
                     "The server returned an unknown or duplicate response identifier".to_owned(),
@@ -1886,10 +1976,14 @@ impl LspRuntime {
                     deadline: now + self.cancellation_grace,
                     failure,
                 });
-                cancel.push(*id);
+                let deadline = now + self.cancellation_grace;
+                match &query.batch {
+                    Some(batch) => cancel.extend(batch.waiting.keys().map(|id| (*id, deadline))),
+                    None => cancel.push((*id, deadline)),
+                }
             }
         }
-        for id in cancel {
+        for (id, deadline) in cancel {
             if self
                 .write_lsp_message(
                     &json!({
@@ -1898,7 +1992,7 @@ impl LspRuntime {
                         "params": {"id": id}
                     }),
                     false,
-                    active[&id].cancellation.as_ref().unwrap().deadline,
+                    deadline,
                 )
                 .await
                 .is_err()
@@ -3659,6 +3753,7 @@ mod tests {
             let mut request = fixture.request(OwnerRequest::Dispatch {
                 method: "test/query".to_owned(),
                 params: None,
+                batch: Vec::new(),
                 documents: Vec::new(),
                 refresh_open_documents: false,
                 raw_request: true,

@@ -102,6 +102,7 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
     let mut shutdown_release = None;
     let mut workspace_uri = None;
     let mut partial_limit_request = None;
+    let mut held_definitions = Vec::<Value>::new();
     let mut open_documents = BTreeMap::new();
     let mut related_mode = env::args().find_map(|argument| {
         argument
@@ -199,6 +200,55 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                 )
                 .is_err()
                 {
+                    return ExitCode::from(1);
+                }
+            }
+            // Line 1 has its answer only after one on line 2, and line 3 has an error.
+            Some("textDocument/definition")
+                if (1..=3).contains(&message["params"]["position"]["line"].as_i64().unwrap_or(0)) =>
+            {
+                let line = message["params"]["position"]["line"].as_i64();
+                let mut answered = Vec::new();
+                match line {
+                    Some(1) => held_definitions.push(message),
+                    Some(2) => {
+                        answered.push(message);
+                        answered.append(&mut held_definitions);
+                    }
+                    _ => {
+                        let error = json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "error": {"code": -32603, "message": "fixture failure"}
+                        });
+                        if write_frame(&mut output, &error, scenario).is_err() {
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                for message in answered {
+                    let position = &message["params"]["position"];
+                    let location = json!({
+                        "uri": message["params"]["textDocument"]["uri"],
+                        "range": {"start": position, "end": position}
+                    });
+                    if result(&mut output, &message, location, scenario).is_err() {
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            Some("$/cancelRequest")
+                if held_definitions
+                    .iter()
+                    .any(|held| held["id"] == message["params"]["id"]) =>
+            {
+                held_definitions.retain(|held| held["id"] != message["params"]["id"]);
+                let error = json!({
+                    "jsonrpc": "2.0",
+                    "id": message["params"]["id"],
+                    "error": {"code": -32800, "message": "fixture request cancelled"}
+                });
+                if write_frame(&mut output, &error, scenario).is_err() {
                     return ExitCode::from(1);
                 }
             }

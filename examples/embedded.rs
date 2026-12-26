@@ -116,6 +116,22 @@ fn call(workspace: &OsString, request: &OsString) -> Result<Value, Failure> {
             let answer = backend.references(first, start, true, 100)?;
             Ok(evidence_json(&answer.evidence))
         }
+        "definitions" => {
+            let places = request["places"].as_array().unwrap().iter().map(|place| {
+                let number = |name: &str| place[name].as_u64().unwrap() as u32;
+                let at = SourcePosition {
+                    line: number("line"),
+                    column: number("column"),
+                };
+                (Path::new(place["file"].as_str().unwrap()), at)
+            });
+            let answers = backend.definitions(&places.collect::<Vec<_>>())?;
+            let answers = answers.into_iter().map(|answer| match answer {
+                Ok(answer) => answer,
+                Err(failure) => json!(failure.code),
+            });
+            Ok(answers.collect())
+        }
         "setup" => backend.setup().map(|setup| {
             let server = |server: lspctl::ServerSetup| {
                 json!({

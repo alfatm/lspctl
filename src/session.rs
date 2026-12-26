@@ -9,7 +9,7 @@ mod process_supervision;
 mod session_log;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -38,11 +38,13 @@ use crate::{
     },
     query::{
         Capabilities, DispatchFailure, DispatchRequest, DispatchResponse, PreviewCreator,
-        PreviewProposal, QueryContext, QueryExecutionFailure, SessionDispatcher, compose, execute,
+        PreviewProposal, QueryCommand, QueryContext, QueryExecutionFailure, SessionDispatcher,
+        compose, execute, normalize_named_result,
     },
     workspace::{
-        DiagnosticCache, DocumentStore, PositionEncoding, TextSynchronization, select_workspace,
-        validate_document_scope, workspace_from_path,
+        DiagnosticCache, DocumentSnapshot, DocumentStore, PositionEncoding, TextSynchronization,
+        Workspace, resolve_source_position, select_workspace, validate_document_scope,
+        workspace_from_path,
     },
 };
 use owner_protocol::{
@@ -132,53 +134,235 @@ pub(crate) fn live_owner_generation(
     Err(owner_unavailable(session_identity, OWNER_NOT_RESPONDING))
 }
 
+/// Where each place is defined, all from one state of the Documents. A place that cannot be asked
+/// about, or that the server refuses, fails alone.
+pub(crate) fn dispatch_definitions(
+    invocation: &ParsedInvocation,
+    places: &[(PathBuf, u32, u32)],
+) -> Result<Vec<Result<Value, QueryExecutionFailure>>, QueryExecutionFailure> {
+    run_async(query_definitions(invocation, places))
+}
+
+/// The Owner that answers an invocation, and what it has agreed with its server.
+struct Connection {
+    configuration: LoadedConfiguration,
+    workspace: Workspace,
+    authorized: AuthorizedServer,
+    endpoint: OwnerEndpoint,
+    queue_deadline: Option<QueueDeadline>,
+    capabilities: Capabilities,
+    position_encoding: PositionEncoding,
+    text_synchronization: TextSynchronization,
+}
+
+impl Connection {
+    async fn open(invocation: &ParsedInvocation) -> Result<Self, ContractFailure> {
+        let queue_deadline = invocation
+            .option_string("--deadline")
+            .map(|value| QueueDeadline::new(parse_duration(&value)));
+        let current_directory = std::env::current_dir().map_err(|error| {
+            owner_unavailable(
+                "sid_0000000000000000000000000000000000000000000000000000000000000000",
+                &error.to_string(),
+            )
+        })?;
+        let mut targets = invocation.option_paths("--sync-file");
+        if let Some(file) = invocation.option_path("--file") {
+            targets.push(file);
+        }
+        let workspace = select_workspace(
+            invocation.option_path("--workspace").as_deref(),
+            &targets,
+            &current_directory,
+        )?;
+        let configuration = load_configuration(
+            &workspace.root,
+            invocation.has_option("--ignore-project-config"),
+        )?;
+        let server = select_server(&configuration, invocation)?;
+        let authorized = authorize_server(&configuration, server)?;
+        let trace_protocol = invocation.has_option("--trace-protocol");
+        let endpoint =
+            connect_or_start_owner(&configuration, &authorized, trace_protocol, queue_deadline)
+                .await?;
+        let owner_capabilities = send_owner_request_with_queue_deadline(
+            &endpoint,
+            OwnerRequest::Capabilities,
+            queue_deadline,
+        )
+        .await?;
+        let position_encoding = match owner_capabilities["positionEncoding"].as_str() {
+            Some("utf-8") => PositionEncoding::Utf8,
+            _ => PositionEncoding::Utf16,
+        };
+        let text_synchronization = match owner_capabilities["textSynchronization"].as_str() {
+            Some("open_close") => TextSynchronization::OpenClose,
+            _ => TextSynchronization::None,
+        };
+        Ok(Self {
+            capabilities: Capabilities::from_owner_result(&owner_capabilities),
+            configuration,
+            workspace,
+            authorized,
+            endpoint,
+            queue_deadline,
+            position_encoding,
+            text_synchronization,
+        })
+    }
+
+    fn document_store(&self) -> DocumentStore {
+        let limits = &self.configuration.synchronization;
+        DocumentStore::new(
+            limits.max_open_documents,
+            limits.max_document_bytes,
+            limits.max_total_text_bytes,
+        )
+    }
+
+    fn request_timeout(&self) -> Duration {
+        parse_duration(&self.authorized.server.request_timeout)
+    }
+}
+
+/// What the Owner itself allows a dispatched request, so that its own answer comes first.
+fn answer_time(configuration: &LoadedConfiguration, request_timeout: Duration) -> Duration {
+    request_timeout
+        .saturating_add(parse_duration(&configuration.session.cancellation_grace))
+        .saturating_add(OWNER_SILENCE_LIMIT)
+}
+
+async fn query_definitions(
+    invocation: &ParsedInvocation,
+    places: &[(PathBuf, u32, u32)],
+) -> Result<Vec<Result<Value, QueryExecutionFailure>>, QueryExecutionFailure> {
+    let connection = Connection::open(invocation).await?;
+    let mut store = connection.document_store();
+    let mut documents = BTreeMap::new();
+    let mut params = Vec::new();
+    let mut answers = Vec::new();
+    for (file, line, column) in places {
+        let document = documents
+            .entry(file)
+            .or_insert_with(|| read_document(&connection, invocation, file, &mut store));
+        let position = document
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|document| {
+                connection.capabilities.require(
+                    QueryCommand::Definition,
+                    Some(document),
+                    invocation,
+                )?;
+                let encoding = connection.position_encoding;
+                resolve_source_position(&document.path, &document.text, *line, *column, encoding)
+                    .map(|position| (&document.uri, position.protocol))
+            });
+        answers.push(match position {
+            Ok((uri, position)) => {
+                params.push(json!({"textDocument": {"uri": uri}, "position": position}));
+                None
+            }
+            Err(failure) => Some(Err(failure.into())),
+        });
+    }
+    if params.is_empty() {
+        return Ok(answers.into_iter().flatten().collect());
+    }
+    let request_timeout = connection.request_timeout();
+    let documents = documents.into_values().flatten();
+    let request = OwnerRequest::Dispatch {
+        method: QueryCommand::Definition.method().unwrap().to_owned(),
+        params: None,
+        batch: params,
+        documents: documents
+            .map(|snapshot| owner_protocol::OwnerDocumentInput {
+                path: snapshot.path,
+                language_id: snapshot.language_id,
+                expected_digest: snapshot.digest,
+            })
+            .collect(),
+        refresh_open_documents: true,
+        raw_request: false,
+        request_timeout_ms: request_timeout.as_millis() as u64,
+        trace_protocol: false,
+        apply_edits: false,
+    };
+    let response = exchange_owner_request(
+        &connection.endpoint,
+        request,
+        connection.queue_deadline,
+        answer_time(&connection.configuration, request_timeout),
+    )
+    .await?;
+    let failed = |error| {
+        let failure = dispatch_failure_from_owner(error);
+        QueryExecutionFailure {
+            server_error: failure.server_error,
+            ..failure.failure.into()
+        }
+    };
+    if !response.ok {
+        return Err(failed(response.error.unwrap_or_else(|| json!({}))));
+    }
+    let mut response = response.result.unwrap_or(Value::Null);
+    let mut settled = response["result"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default()
+        .into_iter();
+    let mut take = || {
+        let mut answer = settled
+            .next()
+            .ok_or_else(|| owner_unavailable(&connection.endpoint.session_identity, "no_answer"))?;
+        if let Some(error) = answer.get_mut("error") {
+            return Err(failed(error.take()));
+        }
+        let result = answer["result"].take();
+        Ok(normalize_named_result(QueryCommand::Definition, result)?)
+    };
+    let answers = answers.into_iter();
+    Ok(answers
+        .map(|refused| refused.unwrap_or_else(&mut take))
+        .collect())
+}
+
+fn read_document(
+    connection: &Connection,
+    invocation: &ParsedInvocation,
+    file: &Path,
+    store: &mut DocumentStore,
+) -> Result<DocumentSnapshot, ContractFailure> {
+    let explicit = invocation.has_option("--server");
+    let path = validate_document_scope(&connection.workspace, file, explicit, false)?;
+    let language_id = document_language_id(
+        &connection.configuration,
+        &connection.authorized.server.name,
+        &path,
+        None,
+        None,
+    )?;
+    let outcome = store.refresh(&path, &language_id, connection.text_synchronization)?;
+    Ok(outcome.snapshot)
+}
+
 async fn dispatch_owner_query(
     invocation: &ParsedInvocation,
     expected: Option<&ExpectedDigests>,
 ) -> Result<Value, QueryExecutionFailure> {
-    let queue_deadline = invocation
-        .option_string("--deadline")
-        .map(|value| QueueDeadline::new(parse_duration(&value)));
-    let current_directory = std::env::current_dir().map_err(|error| {
-        owner_unavailable(
-            "sid_0000000000000000000000000000000000000000000000000000000000000000",
-            &error.to_string(),
-        )
-    })?;
-    let mut targets = invocation.option_paths("--sync-file");
-    if let Some(file) = invocation.option_path("--file") {
-        targets.push(file);
-    }
-    let workspace = select_workspace(
-        invocation.option_path("--workspace").as_deref(),
-        &targets,
-        &current_directory,
-    )?;
-    let configuration = load_configuration(
-        &workspace.root,
-        invocation.has_option("--ignore-project-config"),
-    )?;
-    let server = select_server(&configuration, invocation)?;
-    let request_timeout = parse_duration(&server.request_timeout);
-    let authorized = authorize_server(&configuration, server)?;
-    let trace_protocol = invocation.has_option("--trace-protocol");
-    let endpoint =
-        connect_or_start_owner(&configuration, &authorized, trace_protocol, queue_deadline).await?;
-    let owner_capabilities = send_owner_request_with_queue_deadline(
-        &endpoint,
-        OwnerRequest::Capabilities,
+    let connection = Connection::open(invocation).await?;
+    let request_timeout = connection.request_timeout();
+    let (mut documents, dispatched) = (connection.document_store(), connection.document_store());
+    let Connection {
+        configuration,
+        workspace,
+        authorized,
+        endpoint,
         queue_deadline,
-    )
-    .await?;
-    let capabilities = Capabilities::from_owner_result(&owner_capabilities);
-    let position_encoding = match owner_capabilities["positionEncoding"].as_str() {
-        Some("utf-8") => PositionEncoding::Utf8,
-        _ => PositionEncoding::Utf16,
-    };
-    let text_synchronization = match owner_capabilities["textSynchronization"].as_str() {
-        Some("open_close") => TextSynchronization::OpenClose,
-        _ => TextSynchronization::None,
-    };
+        capabilities,
+        position_encoding,
+        text_synchronization,
+    } = connection;
 
     let mut document = if let Some(path) = invocation.option_path("--file") {
         let path =
@@ -190,11 +374,6 @@ async fn dispatch_owner_query(
             invocation.option_string("--language-id").as_deref(),
             expected,
         )?;
-        let mut documents = DocumentStore::new(
-            configuration.synchronization.max_open_documents,
-            configuration.synchronization.max_document_bytes,
-            configuration.synchronization.max_total_text_bytes,
-        );
         Some(
             documents
                 .refresh(&path, &language_id, text_synchronization)?
@@ -332,11 +511,7 @@ async fn dispatch_owner_query(
         server: &authorized.server.name,
         explicit_language_id: invocation.option_string("--language-id"),
         server_explicitly_selected: invocation.has_option("--server"),
-        documents: DocumentStore::new(
-            configuration.synchronization.max_open_documents,
-            configuration.synchronization.max_document_bytes,
-            configuration.synchronization.max_total_text_bytes,
-        ),
+        documents: dispatched,
         text_synchronization,
         expected,
         unopened: &unopened,
@@ -528,19 +703,14 @@ impl SessionDispatcher for OwnerQueryDispatcher<'_> {
                 ));
             }
         }
-        // What the Owner itself allows a dispatched request, so that its own answer comes first.
-        let answer_time = self
-            .request_timeout
-            .saturating_add(parse_duration(
-                &self.configuration.session.cancellation_grace,
-            ))
-            .saturating_add(OWNER_SILENCE_LIMIT);
+        let answer_time = answer_time(self.configuration, self.request_timeout);
         let response = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(exchange_owner_request(
                 self.endpoint,
                 OwnerRequest::Dispatch {
                     method: request.method,
                     params: request.params,
+                    batch: Vec::new(),
                     documents: synchronized,
                     refresh_open_documents: request.refresh_open_documents,
                     raw_request: request.raw_request,

@@ -7,7 +7,7 @@ pub(crate) const INPUT_ERROR_EXIT_CODE: u8 = 2;
 pub(crate) const INTERNAL_ERROR_EXIT_CODE: u8 = 8;
 
 /// A fully classified failure ready for the stable JSON envelope.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ContractFailure {
     pub(crate) exit_code: u8,
     pub(crate) category: &'static str,

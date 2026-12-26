@@ -23,7 +23,10 @@ use crate::{
         require_own_record,
     },
     query::QueryExecutionFailure,
-    session::{dispatch_guarded_rename, dispatch_owner_query_command, dispatch_session_command},
+    session::{
+        dispatch_definitions, dispatch_guarded_rename, dispatch_owner_query_command,
+        dispatch_session_command,
+    },
     workspace::workspace_from_path,
 };
 pub use crate::{mutation::ExpectedTarget, workspace::PositionEncoding};
@@ -186,6 +189,10 @@ pub fn build_info() -> BuildInfo {
     }
 }
 
+/// The most places of one `Backend::definitions`. Their requests are written before an answer is read,
+/// so together they must fit the buffer of a pipe.
+pub const MAX_PLACES: usize = 64;
+
 /// One Workspace and server selection. Calls block, and panic inside an async runtime.
 #[derive(Debug, Clone)]
 pub struct Backend {
@@ -238,6 +245,33 @@ impl Backend {
 
     pub fn definition(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
         self.query("definition", self.position_options(file, at))
+    }
+
+    /// `definition` for up to `MAX_PLACES` places at once, in their order. One round trip, one refresh
+    /// of the open Documents and one check after the last answer serve all of them, so many places
+    /// cost little more than one. What is wrong with a single place fails that alone.
+    pub fn definitions(
+        &self,
+        places: &[(&Path, SourcePosition)],
+    ) -> Result<Vec<Result<Value, Failure>>, Failure> {
+        if places.len() > MAX_PLACES {
+            return Err(input_failure(&format!(
+                "At most {MAX_PLACES} places can be asked about at once."
+            )));
+        }
+        let Some((first, _)) = places.first() else {
+            return Ok(Vec::new());
+        };
+        let invocation = self.invocation(&["definition"], vec![self.file_option(first)], None);
+        let places = places.iter().map(|(file, at)| {
+            let file = self.workspace.join(file);
+            (file, at.line, at.column)
+        });
+        let answers = dispatch_definitions(&invocation, &places.collect::<Vec<_>>())?;
+        let answers = answers.into_iter();
+        Ok(answers
+            .map(|answer| answer.map_err(Failure::from))
+            .collect())
     }
 
     pub fn declaration(&self, file: &Path, at: SourcePosition) -> Result<QueryResult, Failure> {
