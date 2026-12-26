@@ -25,22 +25,32 @@ publish: verify
     #!/usr/bin/env bash
     set -euo pipefail
     fail() { echo "publish: $*" >&2; exit 1; }
-    changes=$(git status --porcelain)
-    [[ -z "$changes" ]] || fail "the worktree has changes"
-    git fetch --quiet origin scia
     head=$(git rev-parse HEAD)
-    [[ "$head" == "$(git rev-parse origin/scia)" ]] || fail "HEAD is not origin/scia; push it first"
+    require_head() {
+        local changes now
+        changes=$(git status --porcelain)
+        [[ -z "$changes" ]] || fail "the worktree has changes"
+        now=$(git rev-parse HEAD)
+        [[ "$now" == "$head" ]] || fail "HEAD moved from $head to $now"
+    }
+    require_head
+    git fetch --quiet origin scia
     version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version')
     tag=scia-lspctl-v$version
     published=$(scripts/published-commit.sh scia-lspctl "$version")
     if [[ -z "$published" ]]; then
+        [[ "$head" == "$(git rev-parse origin/scia)" ]] || fail "HEAD is not origin/scia; push it first"
         read -rp "Publish scia-lspctl $version ($head) for good? Type the version: " answer
         [[ "$answer" == "$version" ]] || fail "not published"
+        require_head
         cargo publish --locked
     elif [[ "$published" != "$head" ]]; then
-        fail "$version is on crates.io already, from $published; raise the version"
+        fail "$version is on crates.io already, from $published; raise the version, or check out that commit to tag it"
     fi
-    if [[ -z $(git ls-remote origin "refs/tags/$tag") ]]; then
+    tagged=$(git ls-remote origin "refs/tags/$tag" | cut -f 1)
+    if [[ -z "$tagged" ]]; then
         git push origin "$head:refs/tags/$tag"
+    elif [[ "$tagged" != "$head" ]]; then
+        fail "the tag $tag is on $tagged, and the crate is from $head"
     fi
     echo "published scia-lspctl $version from $head"
