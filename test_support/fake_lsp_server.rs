@@ -203,7 +203,8 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            // Line 1 has its answer only after one on line 2, line 3 has an error, and line 4 an answer of
+            // Line 1 has its answer only after one on line 2 or, in column 1, an empty one once it is
+            // cancelled; line 3 has an error, and line 4 an answer of
             // 2 MiB. In column 1 of line 2 a request and notifications come right before the answers.
             Some("textDocument/definition")
                 if (1..=4).contains(&message["params"]["position"]["line"].as_i64().unwrap_or(0)) =>
@@ -267,13 +268,20 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                     .iter()
                     .any(|held| held["id"] == message["params"]["id"]) =>
             {
-                held_definitions.retain(|held| held["id"] != message["params"]["id"]);
-                let error = json!({
-                    "jsonrpc": "2.0",
-                    "id": message["params"]["id"],
-                    "error": {"code": -32800, "message": "fixture request cancelled"}
-                });
-                if write_frame(&mut output, &error, scenario).is_err() {
+                let id = &message["params"]["id"];
+                let mut cancelled = held_definitions.extract_if(.., |held| held["id"] == *id);
+                let held = cancelled.next().unwrap_or_default();
+                drop(cancelled);
+                let answer = if held["params"]["position"]["character"] == 1 {
+                    json!({"jsonrpc": "2.0", "id": id, "result": null})
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": -32800, "message": "fixture request cancelled"}
+                    })
+                };
+                if write_frame(&mut output, &answer, scenario).is_err() {
                     return ExitCode::from(1);
                 }
             }
@@ -789,7 +797,9 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                 update_open_documents(&message, &mut open_documents);
                 let document = &message["params"]["textDocument"];
                 let text = document["text"].as_str().unwrap_or("");
-                for _ in 0..text.matches("// noisy").count() {
+                // A line of its own for each: how long the message is.
+                let noise = text.lines().filter_map(|line| line.strip_prefix("// noise "));
+                for length in noise.map(|length| length.parse().unwrap()) {
                     let diagnostics = json!({
                         "jsonrpc": "2.0",
                         "method": "textDocument/publishDiagnostics",
@@ -798,7 +808,7 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                                 "start": {"line": 0, "character": 0},
                                 "end": {"line": 0, "character": 0}
                             },
-                            "message": "x".repeat(2048)
+                            "message": "x".repeat(length)
                         }]}
                     });
                     if write_frame(&mut output, &diagnostics, scenario).is_err() {

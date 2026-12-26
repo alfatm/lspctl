@@ -55,6 +55,16 @@ impl Fixture {
             .unwrap()
     }
 
+    /// As many as a batch has places, all with this text.
+    fn files(&self, text: &str) -> Vec<String> {
+        let names = (0..MAX_PLACES).map(|index| format!("file{index}.rs"));
+        let names: Vec<_> = names.collect();
+        for name in &names {
+            fs::write(self.workspace.join(name), text).unwrap();
+        }
+        names
+    }
+
     fn configure(&self, more: &str) {
         let path = self.root.path().join("config/lspctl/config.toml");
         let text = fs::read_to_string(&path).unwrap();
@@ -219,9 +229,10 @@ fn each_of_many_places_has_its_own_answer() {
 #[test]
 fn a_place_without_an_answer_in_time_is_cancelled_and_the_others_are_kept() {
     let fixture = Fixture::new();
-    fs::write(fixture.workspace.join("main.rs"), "\n\n\n").unwrap();
+    fs::write(fixture.workspace.join("main.rs"), "\n  \n\n").unwrap();
 
-    let held = [("main.rs", 1, 0), ("main.rs", 0, 0), ("main.rs", 1, 0)];
+    // Cancelled, the first is refused by the server and the last gets an empty answer.
+    let held = [("main.rs", 1, 0), ("main.rs", 0, 0), ("main.rs", 1, 1)];
     let late = success(fixture.definitions_within(&held, 300));
 
     assert_eq!(late, json!(["request_timeout", [], "request_timeout"]));
@@ -270,20 +281,34 @@ fn a_full_batch_is_answered_while_a_request_of_the_server_is_processed() {
 
 /// Such a server stops reading once its own messages are not read.
 #[test]
-fn many_large_files_are_opened_in_a_server_that_writes_about_each() {
-    let fixture = Fixture::new();
-    let text = format!("// noisy // noisy\n{}", "x".repeat(20 * 1024));
-    let names: Vec<_> = (0..MAX_PLACES)
-        .map(|index| format!("file{index}.rs"))
-        .collect();
-    for name in &names {
-        fs::write(fixture.workspace.join(name), &text).unwrap();
+fn many_files_are_opened_in_a_server_that_writes_about_each() {
+    // Few and long, which fill the pipe, or many and short, which fill what the Owner keeps.
+    for (count, length) in [(2, 2048), (30, 10)] {
+        let fixture = Fixture::new();
+        let noise = format!("// noise {length}\n").repeat(count);
+        let names = fixture.files(&format!("{noise}{}", "x".repeat(20 * 1024)));
+        let places: Vec<_> = names.iter().map(|name| (name.as_str(), 0, 0)).collect();
+
+        let answers = success(fixture.definitions_within(&places, 10_000));
+
+        assert_eq!(answers, json!(vec![json!([]); MAX_PLACES]));
     }
+}
 
+/// A write that is broken off ends the server, so it must not be broken off with the time of a request.
+#[test]
+fn a_batch_with_little_time_left_does_not_end_the_owner() {
+    let fixture = Fixture::new();
+    success(fixture.definitions(&[("main.rs", 0, 0)]));
+    let owner = fixture.generation();
+    let names = fixture.files(&"x".repeat(200 * 1024));
     let places: Vec<_> = names.iter().map(|name| (name.as_str(), 0, 0)).collect();
-    let answers = success(fixture.definitions_within(&places, 10_000));
 
-    assert_eq!(answers, json!(vec![json!([]); MAX_PLACES]));
+    for milliseconds in [0, 1, 5] {
+        let answers = success(fixture.definitions_within(&places, milliseconds));
+        assert_eq!(answers.as_array().unwrap().len(), MAX_PLACES);
+        assert_eq!(fixture.generation(), owner);
+    }
 }
 
 #[test]

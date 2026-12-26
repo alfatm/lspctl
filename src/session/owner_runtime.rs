@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    convert::Infallible,
     fs::{self, OpenOptions},
     io,
     num::NonZeroUsize,
@@ -54,9 +55,11 @@ const OWNER_RESPONSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const SERVER_REQUEST_LIMIT: usize = 64;
 /// The answers to a whole batch may come while one request of the server is processed.
 const DRAINED_FRAME_LIMIT: usize = SERVER_REQUEST_LIMIT + crate::MAX_PLACES;
-/// How many Documents of a batch are sent before the frames of the server are taken. One that writes
-/// about each Document and is not read stops reading too.
-const DOCUMENTS_AT_ONCE: usize = 8;
+/// How many frames are kept while one is written.
+const HELD_FRAME_LIMIT: usize = 4096;
+/// What a write for a batch has at least, however little time the caller gives its places: one that is
+/// broken off ends the server, for all clients. Below `OWNER_SILENCE_LIMIT`, so that the caller still waits.
+const WRITE_TIME: Duration = Duration::from_secs(5);
 const SERVER_STATUS_MESSAGE_CHARACTERS: usize = 2000;
 /// Notifications that carry no state lspctl keeps, so that one of them can be lost.
 const STATELESS_NOTIFICATIONS: [&str; 4] = [
@@ -301,10 +304,45 @@ enum ServerFrame {
     },
 }
 
+/// What the server sent and the Owner has not handled yet, in order.
+struct Frames {
+    receiver: mpsc::Receiver<ReceivedFrame>,
+    /// Taken while the Owner wrote.
+    held: VecDeque<ReceivedFrame>,
+}
+
+type ReceivedFrame = Result<Option<ServerFrame>, String>;
+
+impl Frames {
+    async fn next(&mut self) -> Option<ReceivedFrame> {
+        if let Some(frame) = self.held.pop_front() {
+            return Some(frame);
+        }
+        self.receiver.recv().await
+    }
+
+    fn try_next(&mut self) -> Option<ReceivedFrame> {
+        let held = self.held.pop_front();
+        held.or_else(|| self.receiver.try_recv().ok())
+    }
+
+    /// Takes frames until it is dropped. A server whose messages are not read stops reading too, and
+    /// a write to it would never end.
+    async fn hold(&mut self) -> Infallible {
+        for _ in self.held.len()..HELD_FRAME_LIMIT {
+            let Some(frame) = self.receiver.recv().await else {
+                break;
+            };
+            self.held.push_back(frame);
+        }
+        std::future::pending().await
+    }
+}
+
 struct LspRuntime {
     process: SupervisedServerProcess,
     reader: Option<JsonRpcFrameReader<tokio::process::ChildStdout>>,
-    frames: Option<mpsc::Receiver<Result<Option<ServerFrame>, String>>>,
+    frames: Option<Frames>,
     reader_quiescence: Option<mpsc::Sender<ReaderQuiescenceRequest>>,
     reader_task: Option<JoinHandle<()>>,
     writer: JsonRpcFrameWriter<tokio::process::ChildStdin>,
@@ -649,7 +687,7 @@ pub(crate) async fn run_owner(bootstrap: OwnerBootstrap) -> io::Result<()> {
                     lsp.stderr_closed = true;
                 }
             }
-            frame = lsp.frames.as_mut().expect("ready Owners have an LSP reader pump").recv() => {
+            frame = lsp.frames.as_mut().expect("ready Owners have an LSP reader pump").next() => {
                 match frame {
                     Some(Ok(Some(frame))) => {
                         let deadline = active_write_deadline(&active_queries, TokioInstant::now() + lsp.shutdown_timeout);
@@ -931,7 +969,10 @@ impl LspRuntime {
             .expect("the LSP reader pump starts exactly once");
         let (sender, receiver) = mpsc::channel(OWNER_QUEUE_LIMIT);
         let (quiescence_sender, mut quiescence_receiver) = mpsc::channel(1);
-        self.frames = Some(receiver);
+        self.frames = Some(Frames {
+            receiver,
+            held: VecDeque::new(),
+        });
         self.reader_quiescence = Some(quiescence_sender);
         self.reader_task = Some(tokio::spawn(async move {
             loop {
@@ -1031,7 +1072,7 @@ impl LspRuntime {
                         self.stderr_closed = true;
                     }
                 }
-                frame = self.frames.as_mut().expect("initializing Owners have an LSP reader pump").recv() => {
+                frame = self.frames.as_mut().expect("initializing Owners have an LSP reader pump").next() => {
                     let frame = frame
                         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "LSP reader stopped during initialization"))?
                         .map_err(io::Error::other)?
@@ -1114,7 +1155,13 @@ impl LspRuntime {
         cancelled: watch::Receiver<bool>,
         active: &mut BTreeMap<i64, ActiveQuery>,
     ) {
-        let deadline = TokioInstant::now() + timeout;
+        let started = TokioInstant::now();
+        let write_time = if batch.is_empty() {
+            timeout
+        } else {
+            timeout.max(WRITE_TIME)
+        };
+        let deadline = started + write_time;
         if active.len() >= OWNER_QUEUE_LIMIT {
             let _ = response.send(OwnerResponse::failure(
                 owner_generation,
@@ -1139,26 +1186,7 @@ impl LspRuntime {
             wait_for_owner_response_flush(delivered).await;
             return;
         }
-        let mut synchronized = Ok(());
-        for (sent, some) in documents.chunks(DOCUMENTS_AT_ONCE).enumerate() {
-            if sent > 0 {
-                let drained = self.drain_and_resume_reader_frames(active, deadline).await;
-                if let Err(error) = drained {
-                    self.fatal_transport_failure
-                        .get_or_insert_with(|| protocol_failure(error));
-                    let failure = self.fatal_transport_failure.clone();
-                    let failure = failure.unwrap_or_default();
-                    let _ = response.send(OwnerResponse::failure(owner_generation, failure));
-                    wait_for_owner_response_flush(delivered).await;
-                    return;
-                }
-            }
-            synchronized = self.synchronize_documents(some, deadline).await;
-            if synchronized.is_err() {
-                break;
-            }
-        }
-        if let Err(failure) = synchronized {
+        if let Err(failure) = self.synchronize_documents(&documents, deadline).await {
             let _ = response.send(OwnerResponse::failure(
                 owner_generation,
                 contract_failure_value(failure),
@@ -1246,7 +1274,7 @@ impl LspRuntime {
                 response: Some(response),
                 delivered: Some(delivered),
                 cancelled,
-                deadline,
+                deadline: started + timeout,
                 timeout,
                 cancellation: None,
                 partial_token,
@@ -1485,8 +1513,8 @@ impl LspRuntime {
         Ok(())
     }
 
-    /// Takes the answer to one request of a batch, and completes the query with the last one. After a
-    /// timeout an error only says that the request was cancelled; the answers that came are kept.
+    /// Takes the answer to one request of a batch, and completes the query with the last one. An
+    /// answer to a cancelled request proves nothing, since a server may give an empty one.
     async fn settle_in_batch(
         &mut self,
         owner_generation: &str,
@@ -1498,9 +1526,7 @@ impl LspRuntime {
         let Some((id, query)) = batch_of(active, request) else {
             return Ok(());
         };
-        if let Some(cancellation) = &query.cancellation
-            && answer.get("error").is_some()
-        {
+        if let Some(cancellation) = &query.cancellation {
             answer = json!({"error": cancellation.failure});
         }
         let batch = query.batch.as_mut().unwrap();
@@ -1684,13 +1710,21 @@ impl LspRuntime {
             .await
             .map_err(|_| "The LSP reader pump stopped before draining frames".to_owned())?;
 
+        // They came before, and one handled may add to them.
+        for _ in 0..self.frames.as_ref().map_or(0, |frames| frames.held.len()) {
+            let held = self.frames.as_mut().and_then(Frames::try_next);
+            if let Some(frame) = held {
+                self.handle_drained_reader_frame(frame, active, deadline)
+                    .await?;
+            }
+        }
         let mut drained = 0_usize;
         loop {
             tokio::select! {
                 biased;
                 result = &mut quiescence => {
                     result.map_err(|_| "The LSP reader pump stopped before acknowledging drained frames".to_owned())?;
-                    while let Ok(frame) = self.frames.as_mut().expect("ready Owners have an LSP reader pump").try_recv() {
+                    while let Some(frame) = self.frames.as_mut().expect("ready Owners have an LSP reader pump").try_next() {
                         drained = drained.saturating_add(1);
                         if drained > DRAINED_FRAME_LIMIT {
                             return Err("The server emitted too many frames while a request was being processed".to_owned());
@@ -1699,7 +1733,7 @@ impl LspRuntime {
                     }
                     return Ok(resume);
                 }
-                frame = self.frames.as_mut().expect("ready Owners have an LSP reader pump").recv() => {
+                frame = self.frames.as_mut().expect("ready Owners have an LSP reader pump").next() => {
                     let frame = frame.ok_or_else(|| "The LSP reader pump stopped while draining frames".to_owned())?;
                     drained = drained.saturating_add(1);
                     if drained > DRAINED_FRAME_LIMIT {
@@ -2606,7 +2640,7 @@ impl LspRuntime {
                 tokio::select! {
                     biased;
                     _ = tokio_time::sleep_until(deadline) => break,
-                    frame = self.frames.as_mut().expect("ready Owners have an LSP reader pump").recv() => {
+                    frame = self.frames.as_mut().expect("ready Owners have an LSP reader pump").next() => {
                         match frame {
                             Some(Ok(Some(ServerFrame::Message(frame)))) if is_response_for(&frame.message, &json!(id)) => {
                                 if frame.message.get("result") != Some(&Value::Null) {
@@ -2675,14 +2709,21 @@ impl LspRuntime {
                 "The language-server session is no longer synchronized or writable",
             ));
         }
-        let result = self
+        let write = self
             .writer
-            .write_json_rpc_frame_with_bytes(message, deadline)
-            .await
-            .map_err(|error| match error {
-                JsonRpcTransportError::WriteFrame(source) => source,
-                error => io::Error::other(error),
-            });
+            .write_json_rpc_frame_with_bytes(message, deadline);
+        let written = match &mut self.frames {
+            Some(frames) => tokio::select! {
+                biased;
+                written = write => written,
+                never = frames.hold() => match never {},
+            },
+            None => write.await,
+        };
+        let result = written.map_err(|error| match error {
+            JsonRpcTransportError::WriteFrame(source) => source,
+            error => io::Error::other(error),
+        });
         if !self.writer.is_reusable() {
             if let Err(error) = &result {
                 self.fatal_transport_failure
@@ -2727,10 +2768,14 @@ fn active_write_deadline(
     active
         .values()
         .map(|query| {
-            query
-                .cancellation
-                .as_ref()
-                .map_or(query.deadline, |cancellation| cancellation.deadline)
+            let cancellation = query.cancellation.as_ref();
+            let deadline =
+                cancellation.map_or(query.deadline, |cancellation| cancellation.deadline);
+            if query.batch.is_some() {
+                deadline.max(TokioInstant::now() + WRITE_TIME)
+            } else {
+                deadline
+            }
         })
         .min()
         .unwrap_or(fallback)
