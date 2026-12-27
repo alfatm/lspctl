@@ -15,3 +15,4 @@ later one may change it. What it does and promises is in
 | Version | Built on |
 |---|---|
 | 0.2.0 | lspctl 0.1.5 |
+| 0.2.1 | the same, and `execute_command` in the library |
