@@ -137,6 +137,18 @@ fn call(workspace: &OsString, request: &OsString) -> Result<Value, Failure> {
             });
             Ok(answers.collect())
         }
+        "symbols" => {
+            let files = request["files"].as_array().unwrap().iter();
+            let files: Vec<_> = files
+                .map(|file| Path::new(file.as_str().unwrap()))
+                .collect();
+            let answers = backend.symbols_of(&files, Duration::from_secs(10))?;
+            let answers = answers.into_iter().map(|answer| match answer {
+                Ok(answer) => json!([answer.result, evidence_json(&answer.evidence)]),
+                Err(failure) => json!(failure.code),
+            });
+            Ok(answers.collect())
+        }
         "setup" => backend.setup().map(|setup| {
             let server = |server: lspctl::ServerSetup| {
                 json!({

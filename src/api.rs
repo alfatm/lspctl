@@ -25,7 +25,7 @@ use crate::{
     query::QueryExecutionFailure,
     session::{
         dispatch_definitions, dispatch_guarded_rename, dispatch_owner_query_command,
-        dispatch_session_command,
+        dispatch_session_command, dispatch_symbols_of,
     },
     workspace::workspace_from_path,
 };
@@ -234,6 +234,41 @@ impl Backend {
 
     pub fn document_symbols(&self, file: &Path) -> Result<QueryResult, Failure> {
         self.query("document-symbols", vec![self.file_option(file)])
+    }
+
+    /// `document_symbols` of up to `MAX_PLACES` files at once, in their order: for a server that takes
+    /// its time for each, as the Svelte one waits a second. `time` and the failures are those of
+    /// `definitions`. The evidence of each answer names all the files.
+    pub fn symbols_of(
+        &self,
+        files: &[&Path],
+        time: Duration,
+    ) -> Result<Vec<Result<QueryResult, Failure>>, Failure> {
+        if files.len() > MAX_PLACES {
+            return Err(input_failure(&format!(
+                "At most {MAX_PLACES} files can be asked about at once."
+            )));
+        }
+        let Some(first) = files.first() else {
+            return Ok(Vec::new());
+        };
+        let options = vec![self.file_option(first)];
+        let invocation = self.invocation(&["document-symbols"], options, None);
+        let files: Vec<_> = files.iter().map(|file| self.workspace.join(file)).collect();
+        let (answers, context) = dispatch_symbols_of(&invocation, &files, time)?;
+        let answered = answers.iter().any(Result::is_ok);
+        let evidence = answered.then(|| evidence(&json!({"context": context})));
+        let evidence = evidence.transpose()?;
+        let answers = answers.into_iter().map(|answer| {
+            let evidence = evidence.clone().ok_or_else(|| malformed("/context"));
+            Ok(QueryResult {
+                result: answer?,
+                evidence: evidence?,
+                page: None,
+                diagnostics: None,
+            })
+        });
+        Ok(answers.collect())
     }
 
     pub fn workspace_symbols(&self, query: &str, limit: usize) -> Result<QueryResult, Failure> {
@@ -616,26 +651,36 @@ fn deadline_option(deadline: Duration) -> Result<String, Failure> {
 }
 
 fn query_result(envelope: Value) -> Result<QueryResult, Failure> {
-    let position_encoding = match string_at(&envelope, "/context/resultPositionEncoding")?.as_str()
-    {
+    let evidence = evidence(&envelope)?;
+    let page = envelope.get("page").map(page).transpose()?;
+    let diagnostics = envelope
+        .get("diagnostics")
+        .map(diagnostic_state)
+        .transpose()?;
+    Ok(QueryResult {
+        result: take_result(envelope)?,
+        evidence,
+        page,
+        diagnostics,
+    })
+}
+
+fn evidence(envelope: &Value) -> Result<Evidence, Failure> {
+    let position_encoding = match string_at(envelope, "/context/resultPositionEncoding")?.as_str() {
         "utf-8" => PositionEncoding::Utf8,
         "utf-16" => PositionEncoding::Utf16,
         _ => return Err(malformed("/context/resultPositionEncoding")),
     };
-    let documents = field(
-        &envelope,
-        "/context/synchronization/before",
-        Value::as_array,
-    )?
-    .iter()
-    .map(|document| {
-        Ok(DocumentEvidence {
-            uri: string_at(document, "/uri")?,
-            digest: string_at(document, "/digest")?,
-            version: field(document, "/version", Value::as_i64)?,
+    let documents = field(envelope, "/context/synchronization/before", Value::as_array)?
+        .iter()
+        .map(|document| {
+            Ok(DocumentEvidence {
+                uri: string_at(document, "/uri")?,
+                digest: string_at(document, "/digest")?,
+                version: field(document, "/version", Value::as_i64)?,
+            })
         })
-    })
-    .collect::<Result<Vec<_>, Failure>>()?;
+        .collect::<Result<Vec<_>, Failure>>()?;
     let progress = envelope
         .pointer("/context/serverProgress")
         .and_then(Value::as_array)
@@ -647,32 +692,21 @@ fn query_result(envelope: Value) -> Result<QueryResult, Failure> {
         .transpose()
         .map_err(|_| malformed("/context/serverStatus"))?;
     let refresh_failures = field(
-        &envelope,
+        envelope,
         "/context/synchronization/failures",
         Value::as_array,
     )?
     .clone();
-    let evidence = Evidence {
-        workspace_uri: string_at(&envelope, "/context/workspaceUri")?,
-        server: string_at(&envelope, "/context/server")?,
-        session_identity: string_at(&envelope, "/context/sessionIdentity")?,
-        owner_generation: string_at(&envelope, "/context/ownerGeneration")?,
+    Ok(Evidence {
+        workspace_uri: string_at(envelope, "/context/workspaceUri")?,
+        server: string_at(envelope, "/context/server")?,
+        session_identity: string_at(envelope, "/context/sessionIdentity")?,
+        owner_generation: string_at(envelope, "/context/ownerGeneration")?,
         position_encoding,
         documents,
         progress,
         server_status,
         refresh_failures,
-    };
-    let page = envelope.get("page").map(page).transpose()?;
-    let diagnostics = envelope
-        .get("diagnostics")
-        .map(diagnostic_state)
-        .transpose()?;
-    Ok(QueryResult {
-        result: take_result(envelope)?,
-        evidence,
-        page,
-        diagnostics,
     })
 }
 

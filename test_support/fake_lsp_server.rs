@@ -103,6 +103,7 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
     let mut workspace_uri = None;
     let mut partial_limit_request = None;
     let mut held_definitions = Vec::<Value>::new();
+    let mut held_symbols = Vec::<Value>::new();
     let mut open_documents = BTreeMap::new();
     let mut related_mode = env::args().find_map(|argument| {
         argument
@@ -283,6 +284,25 @@ fn serve(scenario: Scenario, event_log: Option<PathBuf>) -> ExitCode {
                 };
                 if write_frame(&mut output, &answer, scenario).is_err() {
                     return ExitCode::from(1);
+                }
+            }
+            // The symbols of `held.rs` come only after those of another file.
+            Some("textDocument/documentSymbol")
+                if message["params"]["textDocument"]["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.ends_with("/held.rs")) =>
+            {
+                held_symbols.push(message);
+            }
+            Some("textDocument/documentSymbol") if !held_symbols.is_empty() => {
+                if result(&mut output, &message, json!([]), scenario).is_err() {
+                    return ExitCode::from(1);
+                }
+                for message in held_symbols.drain(..) {
+                    let symbols = json!([{"name": "held"}]);
+                    if result(&mut output, &message, symbols, scenario).is_err() {
+                        return ExitCode::from(1);
+                    }
                 }
             }
             Some("textDocument/definition")

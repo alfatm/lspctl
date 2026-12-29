@@ -565,7 +565,7 @@ pub(crate) struct QueryContext {
 }
 
 impl QueryContext {
-    fn json(&self, has_input_position: bool) -> Value {
+    pub(crate) fn json(&self, has_input_position: bool) -> Value {
         let mut context = json!({
             "workspaceUri": self.workspace_uri,
             "server": self.server,
@@ -764,26 +764,7 @@ pub(crate) fn compose(
         request.work_done_progress = capabilities.work_done_progress(command);
     }
     if let Some(request) = &mut request {
-        request.refresh_open_documents = matches!(
-            command,
-            QueryCommand::Definition
-                | QueryCommand::Declaration
-                | QueryCommand::TypeDefinition
-                | QueryCommand::Implementation
-                | QueryCommand::References
-                | QueryCommand::PrepareCallHierarchy
-                | QueryCommand::IncomingCalls
-                | QueryCommand::OutgoingCalls
-                | QueryCommand::Hover
-                | QueryCommand::PrepareRename
-                | QueryCommand::Rename
-                | QueryCommand::DocumentDiagnostics
-                | QueryCommand::CodeActions
-                | QueryCommand::ResolvedCodeAction
-                | QueryCommand::WorkspaceSymbols
-                | QueryCommand::WorkspaceDiagnostics
-                | QueryCommand::ExecuteCommand
-        );
+        request.refresh_open_documents = depends_on_open_documents(command);
         request.raw_request = command == QueryCommand::Raw;
         request.trace_protocol = invocation.has_option("--trace-protocol");
         request.apply_edits =
@@ -798,6 +779,30 @@ pub(crate) fn compose(
         capabilities: (command == QueryCommand::Capabilities).then(|| capabilities.clone()),
         capabilities_raw: command == QueryCommand::Capabilities && invocation.has_option("--raw"),
     })
+}
+
+/// Whether the answer depends on other files than its own, so that all open ones are read again.
+pub(crate) fn depends_on_open_documents(command: QueryCommand) -> bool {
+    matches!(
+        command,
+        QueryCommand::Definition
+            | QueryCommand::Declaration
+            | QueryCommand::TypeDefinition
+            | QueryCommand::Implementation
+            | QueryCommand::References
+            | QueryCommand::PrepareCallHierarchy
+            | QueryCommand::IncomingCalls
+            | QueryCommand::OutgoingCalls
+            | QueryCommand::Hover
+            | QueryCommand::PrepareRename
+            | QueryCommand::Rename
+            | QueryCommand::DocumentDiagnostics
+            | QueryCommand::CodeActions
+            | QueryCommand::ResolvedCodeAction
+            | QueryCommand::WorkspaceSymbols
+            | QueryCommand::WorkspaceDiagnostics
+            | QueryCommand::ExecuteCommand
+    )
 }
 
 /// Dispatches one composed LSP Query and produces a contract-shaped envelope.

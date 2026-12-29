@@ -39,7 +39,7 @@ use crate::{
     query::{
         Capabilities, DispatchFailure, DispatchRequest, DispatchResponse, PreviewCreator,
         PreviewProposal, QueryCommand, QueryContext, QueryExecutionFailure, SessionDispatcher,
-        compose, execute, normalize_named_result,
+        compose, depends_on_open_documents, execute, normalize_named_result,
     },
     workspace::{
         DiagnosticCache, DocumentSnapshot, DocumentStore, PositionEncoding, TextSynchronization,
@@ -140,9 +140,34 @@ pub(crate) fn dispatch_definitions(
     invocation: &ParsedInvocation,
     places: &[(PathBuf, u32, u32)],
     time: Duration,
-) -> Result<Vec<Result<Value, QueryExecutionFailure>>, QueryExecutionFailure> {
-    run_async(query_definitions(invocation, places, time))
+) -> Result<BatchAnswers, QueryExecutionFailure> {
+    let files: Vec<_> = places.iter().map(|(file, _, _)| file.clone()).collect();
+    let params = |connection: &Connection, index: usize, document: &DocumentSnapshot| {
+        let (_, line, column) = places[index];
+        let encoding = connection.position_encoding;
+        let position =
+            resolve_source_position(&document.path, &document.text, line, column, encoding)?;
+        Ok(json!({"textDocument": {"uri": document.uri}, "position": position.protocol}))
+    };
+    let command = QueryCommand::Definition;
+    let (answers, _) = run_async(query_batch(invocation, command, &files, params, time))?;
+    Ok(answers)
 }
+
+/// The symbols of each file, and the context of an envelope for all of them.
+pub(crate) fn dispatch_symbols_of(
+    invocation: &ParsedInvocation,
+    files: &[PathBuf],
+    time: Duration,
+) -> Result<(BatchAnswers, Value), QueryExecutionFailure> {
+    let params = |_: &Connection, _: usize, document: &DocumentSnapshot| {
+        Ok(json!({"textDocument": {"uri": document.uri}}))
+    };
+    let command = QueryCommand::DocumentSymbols;
+    run_async(query_batch(invocation, command, files, params, time))
+}
+
+type BatchAnswers = Vec<Result<Value, QueryExecutionFailure>>;
 
 /// The Owner that answers an invocation, and what it has agreed with its server.
 struct Connection {
@@ -224,6 +249,21 @@ impl Connection {
     fn request_timeout(&self) -> Duration {
         parse_duration(&self.authorized.server.request_timeout)
     }
+
+    /// Before anything was dispatched.
+    fn context(&self) -> QueryContext {
+        QueryContext {
+            workspace_uri: self.configuration.workspace_uri.clone(),
+            server: self.authorized.server.name.clone(),
+            session_identity: self.authorized.session_identity.clone(),
+            owner_generation: self.endpoint.owner_generation.clone(),
+            result_position_encoding: self.position_encoding,
+            server_progress: Vec::new(),
+            server_status: None,
+            synchronization: Value::Null,
+            recovery: json!({"required": false}),
+        }
+    }
 }
 
 /// What the Owner itself allows a dispatched request, so that its own answer comes first.
@@ -233,48 +273,48 @@ fn answer_time(configuration: &LoadedConfiguration, request_timeout: Duration) -
         .saturating_add(OWNER_SILENCE_LIMIT)
 }
 
-async fn query_definitions(
+/// One request for each of the files, which may repeat, with the `params` for its index.
+async fn query_batch(
     invocation: &ParsedInvocation,
-    places: &[(PathBuf, u32, u32)],
+    command: QueryCommand,
+    files: &[PathBuf],
+    params_of: impl Fn(&Connection, usize, &DocumentSnapshot) -> Result<Value, ContractFailure>,
     time: Duration,
-) -> Result<Vec<Result<Value, QueryExecutionFailure>>, QueryExecutionFailure> {
+) -> Result<(BatchAnswers, Value), QueryExecutionFailure> {
     let connection = Connection::open(invocation).await?;
     let mut store = connection.document_store();
     let mut documents = BTreeMap::new();
     let mut params = Vec::new();
     let mut answers = Vec::new();
-    for (file, line, column) in places {
+    for (index, file) in files.iter().enumerate() {
         let document = documents
             .entry(file)
             .or_insert_with(|| read_document(&connection, invocation, file, &mut store));
-        let position = document
+        let asked = document
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|document| {
-                connection.capabilities.require(
-                    QueryCommand::Definition,
-                    Some(document),
-                    invocation,
-                )?;
-                let encoding = connection.position_encoding;
-                resolve_source_position(&document.path, &document.text, *line, *column, encoding)
-                    .map(|position| (&document.uri, position.protocol))
+                let capabilities = &connection.capabilities;
+                capabilities.require(command, Some(document), invocation)?;
+                params_of(&connection, index, document)
             });
-        answers.push(match position {
-            Ok((uri, position)) => {
-                params.push(json!({"textDocument": {"uri": uri}, "position": position}));
+        answers.push(match asked {
+            Ok(asked) => {
+                params.push(asked);
                 None
             }
             Err(failure) => Some(Err(failure.into())),
         });
     }
+    let mut context = connection.context();
     if params.is_empty() {
-        return Ok(answers.into_iter().flatten().collect());
+        let answers = answers.into_iter().flatten().collect();
+        return Ok((answers, context.json(false)));
     }
     let request_timeout = connection.request_timeout().min(time);
     let documents = documents.into_values().flatten();
     let request = OwnerRequest::Dispatch {
-        method: QueryCommand::Definition.method().unwrap().to_owned(),
+        method: command.method().unwrap().to_owned(),
         params: None,
         batch: params,
         documents: documents
@@ -284,7 +324,7 @@ async fn query_definitions(
                 expected_digest: snapshot.digest,
             })
             .collect(),
-        refresh_open_documents: true,
+        refresh_open_documents: depends_on_open_documents(command),
         raw_request: false,
         request_timeout_ms: request_timeout.as_millis() as u64,
         trace_protocol: false,
@@ -308,6 +348,12 @@ async fn query_definitions(
         return Err(failed(response.error.unwrap_or_else(|| json!({}))));
     }
     let mut response = response.result.unwrap_or(Value::Null);
+    context.synchronization = response["synchronization"].take();
+    context.server_progress = response["serverProgress"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    context.server_status = response.get_mut("serverStatus").map(Value::take);
     let mut settled = response["result"]
         .as_array_mut()
         .map(std::mem::take)
@@ -321,12 +367,11 @@ async fn query_definitions(
             return Err(failed(error.take()));
         }
         let result = answer["result"].take();
-        Ok(normalize_named_result(QueryCommand::Definition, result)?)
+        Ok(normalize_named_result(command, result)?)
     };
     let answers = answers.into_iter();
-    Ok(answers
-        .map(|refused| refused.unwrap_or_else(&mut take))
-        .collect())
+    let answers = answers.map(|refused| refused.unwrap_or_else(&mut take));
+    Ok((answers.collect(), context.json(false)))
 }
 
 fn read_document(
@@ -355,6 +400,7 @@ async fn dispatch_owner_query(
     let connection = Connection::open(invocation).await?;
     let request_timeout = connection.request_timeout();
     let (mut documents, dispatched) = (connection.document_store(), connection.document_store());
+    let mut context = connection.context();
     let Connection {
         configuration,
         workspace,
@@ -470,34 +516,24 @@ async fn dispatch_owner_query(
     if let (Some(expected), Some(request)) = (expected, &mut composed.request) {
         request.synchronized_files = expected.keys().cloned().collect();
     }
-    let context = QueryContext {
-        workspace_uri: configuration.workspace_uri.clone(),
-        server: authorized.server.name.clone(),
-        session_identity: authorized.session_identity.clone(),
-        owner_generation: endpoint.owner_generation.clone(),
-        result_position_encoding: position_encoding,
-        server_progress: Vec::new(),
-        server_status: None,
-        synchronization: json!({
-            "mode": if invocation.command_path().first().is_some_and(|command| command == "workspace-diagnostics") {
-                "workspace"
-            } else if document.is_some() {
-                "document"
-            } else {
-                "none"
-            },
-            "bestEffort": false,
-            "before": document.as_ref().map(|snapshot| json!({
-                "uri": snapshot.uri,
-                "digest": snapshot.digest,
-                "version": snapshot.version,
-                "languageId": snapshot.language_id
-            })).into_iter().collect::<Vec<_>>(),
-            "failures": [],
-            "postResponseChanged": []
-        }),
-        recovery: json!({"required": false}),
-    };
+    context.synchronization = json!({
+        "mode": if invocation.command_path().first().is_some_and(|command| command == "workspace-diagnostics") {
+            "workspace"
+        } else if document.is_some() {
+            "document"
+        } else {
+            "none"
+        },
+        "bestEffort": false,
+        "before": document.as_ref().map(|snapshot| json!({
+            "uri": snapshot.uri,
+            "digest": snapshot.digest,
+            "version": snapshot.version,
+            "languageId": snapshot.language_id
+        })).into_iter().collect::<Vec<_>>(),
+        "failures": [],
+        "postResponseChanged": []
+    });
     let unopened = expected
         .into_iter()
         .flat_map(ExpectedDigests::keys)

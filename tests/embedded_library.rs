@@ -225,6 +225,31 @@ fn each_of_many_places_has_its_own_answer() {
     assert_eq!(answers, expected);
 }
 
+/// The first waits in the server for the last, so that they cannot be asked about one after another.
+#[test]
+fn symbols_of_many_files_are_asked_at_once_and_name_their_bytes() {
+    let fixture = Fixture::new();
+    fs::write(fixture.workspace.join("held.rs"), "fn held() {}\n").unwrap();
+    let request = json!({"call": "symbols", "files": ["held.rs", "absent.rs", "main.rs"]});
+
+    let answers = fixture
+        .command(&embedded_executable())
+        .arg("--call")
+        .arg(&fixture.workspace)
+        .arg(request.to_string())
+        .output();
+    let answers = success(answers.unwrap());
+
+    assert_eq!(answers[0][0], json!([{"name": "held"}]));
+    assert_eq!(answers[1], "workspace_selection_failed");
+    assert_eq!(answers[2][0], json!([]));
+    for answer in [&answers[0], &answers[2]] {
+        let documents = answer[1]["documents"].as_array().unwrap();
+        assert_eq!(documents.len(), 2, "{answer}");
+        assert_eq!(answer[1]["ownerGeneration"], fixture.generation());
+    }
+}
+
 /// Else a late answer to one of them would come to the Owner as that to an unknown request.
 #[test]
 fn a_place_without_an_answer_in_time_is_cancelled_and_the_others_are_kept() {
