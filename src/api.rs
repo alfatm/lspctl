@@ -238,7 +238,7 @@ impl Backend {
 
     /// `document_symbols` of up to `MAX_PLACES` files at once, in their order: for a server that takes
     /// its time for each, as the Svelte one waits a second. `time` and the failures are those of
-    /// `definitions`. The evidence of each answer names all the files.
+    /// `definitions`. The evidence of each answer names all the files that are still open after them.
     pub fn symbols_of(
         &self,
         files: &[&Path],
